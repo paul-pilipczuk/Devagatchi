@@ -53,8 +53,7 @@ fn sync_repositories(
                     report.added = report.added.saturating_add(event.added);
                     report.deleted = report.deleted.saturating_add(event.deleted);
                     report.files = report.files.saturating_add(event.files);
-                    pet.seen.insert(event.key.clone());
-                    pet.events.push(event);
+                    pet.record_event(event);
                 }
                 pet.repos[index].head = batch.head;
                 report.pending |= batch.pending;

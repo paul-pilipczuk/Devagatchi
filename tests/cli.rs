@@ -80,12 +80,20 @@ fn scopes_keep_pets_independent_and_ignore_local_data() {
     s.setup();
     s.ok(&["init", "Mochi"]);
     s.ok(&["init", "Scout", "--repo"]);
-    assert!(s.ok(&["status"]).contains("Mochi"));
-    assert!(s.ok(&["status"]).contains("Scout"));
+    let status = s.ok(&["status"]);
+    for text in ["Mochi", "Scout", "Food [", "Mood:", "Care mode: cozy"] {
+        assert!(status.contains(text));
+    }
+    assert!(!status.contains("Lifetime XP:"));
+    assert!(!status.contains("Commits spotted:"));
     assert!(!s.cli(&["feed", "25"]).status.success());
     s.ok(&["feed", "25", "--both"]);
-    assert!(s.ok(&["status", "--global"]).contains("Food earned: 15"));
-    assert!(s.ok(&["status", "--repo"]).contains("Food earned: 15"));
+    assert!(s.ok(&["stats", "--global"]).contains("Food earned: 15"));
+    assert!(s.ok(&["stats", "--repo"]).contains("Food earned: 15"));
+    assert_eq!(
+        s.ok(&["stats", "--both"]).matches("Lifetime XP: 0").count(),
+        2
+    );
     assert!(s
         .git(&["check-ignore", ".devagatchi.local"])
         .contains(".devagatchi.local"));
@@ -101,8 +109,10 @@ fn line_stats_fan_out_and_sync_is_idempotent() {
     s.ok(&["init", "Mochi"]);
     s.ok(&["init", "Scout", "--repo"]);
     s.commit("file.txt", &"hello\n".repeat(25));
+    assert_eq!(s.ok(&["stats"]).matches("Lifetime XP: 0").count(), 2);
     let out = s.ok(&["sync"]);
     assert_eq!(out.matches("+25 / -0 lines, +23 food").count(), 2);
+    assert_eq!(out.matches("+16 XP").count(), 2);
     let state = fs::read(s.global()).unwrap();
     assert!(s.ok(&["sync"]).contains("0 new commit(s)"));
     assert_eq!(state, fs::read(s.global()).unwrap());
@@ -116,6 +126,21 @@ fn line_stats_fan_out_and_sync_is_idempotent() {
     assert!(s.ok(&["sync"]).contains("+0 / -0 lines, +5 food"));
     s.commit("renamed.txt", &"hello\n".repeat(90));
     assert!(s.ok(&["sync"]).contains("+0 / -10 lines"));
+    let stats = s.ok(&["stats"]);
+    for line in [
+        "Level 2",
+        "XP [########------------] 15/34 to level 3",
+        "Lifetime XP: 45",
+        "Commits spotted: 5",
+        "Git lines changed: 110 (+100 / -10)",
+        "Eligible new files: 1",
+    ] {
+        assert_eq!(
+            stats.lines().filter(|row| *row == line).count(),
+            2,
+            "{line}"
+        );
+    }
 }
 #[test]
 fn legacy_migration_preserves_identity_and_totals() {
@@ -136,14 +161,95 @@ fn legacy_migration_preserves_identity_and_totals() {
     .unwrap();
     let out = s.ok(&["status"]);
     assert!(out.contains("Mochi the dog"));
+    let out = s.ok(&["stats"]);
+    assert!(out.contains("Lifetime XP: 0"));
     assert!(out.contains("Commits spotted: 8"));
-    assert!(out.contains("Lines fed (lifetime): 42"));
+    assert!(out.contains("Manual lines fed: 42"));
     s.ok(&["color", "cyan"]);
     assert!(fs::read_to_string(s.global())
         .unwrap()
-        .starts_with("devagatchi-v2"));
+        .starts_with("devagatchi-v3"));
     assert!(s.ok(&["sync"]).contains("0 new commit(s)"));
     assert!(s.global().with_extension("txt.v1.bak").exists());
+}
+
+#[test]
+fn v2_stats_credit_recorded_commits_once_and_preserve_care() {
+    let s = Sandbox::new();
+    s.setup();
+    s.ok(&["init", "M"]);
+    s.ok(&["feed", "400"]);
+    s.commit("work", &"x\n".repeat(25));
+    s.ok(&["sync"]);
+    let expected_stats = s.ok(&["stats"]);
+
+    // Version 2 has the same event rows, but has no lifetime record.
+    let saved = fs::read_to_string(s.global()).unwrap();
+    let v2 = saved
+        .replacen("devagatchi-v3", "devagatchi-v2", 1)
+        .lines()
+        .filter(|row| !row.starts_with("T\t"))
+        .map(|row| format!("{row}\n"))
+        .collect::<String>();
+    fs::write(s.global(), &v2).unwrap();
+    let stats = s.ok(&["stats"]);
+    for line in [
+        "Lifetime XP: 16",
+        "Commits spotted: 1",
+        "Manual lines fed: 400",
+        "Manual feeds recorded: 1",
+    ] {
+        assert!(stats.lines().any(|row| row == line), "{line}");
+    }
+    assert_eq!(stats, expected_stats);
+    assert_eq!(fs::read_to_string(s.global()).unwrap(), v2);
+    s.ok(&["mode", "traditional"]);
+    assert_eq!(s.ok(&["stats"]), stats);
+    s.commit("work", &"x\n".repeat(26));
+    s.ok(&["reconcile"]);
+    assert!(s.ok(&["sync"]).contains("0 new commit(s)"));
+    assert_eq!(s.ok(&["stats"]), stats);
+    assert_eq!(
+        fs::read_to_string(s.global())
+            .unwrap()
+            .lines()
+            .filter(|row| row.starts_with("T\t"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn level_100_stats_show_bonus_xp_from_later_commits() {
+    let s = Sandbox::new();
+    s.setup();
+    s.ok(&["init", "M"]);
+    // Start one XP short of the cap to exercise crossing it in a real sync.
+    let path = s.global();
+    let save = fs::read_to_string(&path).unwrap();
+    fs::write(
+        path,
+        save.replace(
+            "T\t0\t0\t0\t0\t0\t0\t0\n",
+            "T\t0\t0\t0\t0\t0\t0\t14118116\n",
+        ),
+    )
+    .unwrap();
+    assert!(s.ok(&["stats"]).contains("Level 99"));
+    s.commit("work", "one\n");
+    s.ok(&["sync"]);
+    s.ok(&["feed", "625"]);
+    s.commit("work", "one\ntwo\n");
+    s.ok(&["sync"]);
+    let stats = s.ok(&["stats"]);
+    for line in [
+        "Level 100",
+        "XP [####################] Max level",
+        "Lifetime XP: 14118140",
+        "Bonus XP: 23",
+    ] {
+        assert!(stats.lines().any(|row| row == line), "{line}");
+    }
 }
 #[test]
 fn manual_and_git_lines_share_budget_and_invalid_inputs_do_not_write() {
@@ -189,7 +295,7 @@ fn global_multiple_repositories_and_custom_excludes() {
         .unwrap();
     assert!(out.status.success());
     assert!(s
-        .ok(&["status", "--global"])
+        .ok(&["stats", "--global"])
         .contains("Connected repositories: 2"));
 }
 #[test]
@@ -197,7 +303,7 @@ fn help_before_setup_and_all_settings() {
     let s = Sandbox::new();
     assert!(s.ok(&[]).contains("USAGE"));
     for c in [
-        "init", "status", "feed", "mode", "pet", "color", "connect", "exclude", "help",
+        "init", "status", "stats", "feed", "mode", "pet", "color", "connect", "exclude", "help",
     ] {
         assert!(s.ok(&[c, "--help"]).contains("USAGE"));
     }
@@ -224,11 +330,12 @@ fn hooks_feed_both_preserve_amends_and_uninstall_cleanly() {
         .ok(&["hooks", "status"])
         .contains("post-commit: installed"));
     s.commit("food.txt", &"x\n".repeat(25));
-    assert!(s.ok(&["status", "--global"]).contains("Food earned: 23"));
-    assert!(s.ok(&["status", "--repo"]).contains("Food earned: 23"));
-    s.git(&["commit", "--amend", "--no-edit"]);
+    assert!(s.ok(&["stats", "--global"]).contains("Food earned: 23"));
+    assert!(s.ok(&["stats", "--repo"]).contains("Food earned: 23"));
+    s.git(&["commit", "--amend", "-qm", "rewritten work"]);
     assert!(s.ok(&["sync"]).contains("0 new commit(s)"));
-    assert!(s.ok(&["status", "--global"]).contains("Commits spotted: 1"));
+    assert!(s.ok(&["stats", "--global"]).contains("Commits spotted: 1"));
+    assert_eq!(s.ok(&["stats"]).matches("Lifetime XP: 16").count(), 2);
     let before = fs::read(s.global()).unwrap();
     s.ok(&["hook", "push"]);
     assert_eq!(before, fs::read(s.global()).unwrap());
@@ -269,7 +376,7 @@ fn catch_up_is_bounded_and_does_not_skip_branches() {
         .ok(&["sync", "--catch-up"])
         .contains("More history remains"));
     assert!(s.ok(&["sync", "--catch-up"]).contains("1 new commit(s)"));
-    assert!(s.ok(&["status"]).contains("Commits spotted: 201"));
+    assert!(s.ok(&["stats"]).contains("Commits spotted: 201"));
     assert!(s.ok(&["sync"]).contains("0 new commit(s)"));
 }
 #[test]
@@ -310,7 +417,7 @@ fn worktrees_share_global_duplicate_protection_but_keep_local_pets() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(s.ok(&["status", "--global"]).contains("Commits spotted: 1"));
+    assert!(s.ok(&["stats", "--global"]).contains("Commits spotted: 1"));
 }
 #[test]
 fn concurrent_feeding_preserves_state_and_locks_release_after_exit() {
@@ -332,9 +439,9 @@ fn concurrent_feeding_preserves_state_and_locks_release_after_exit() {
         .map(|c| c.wait().unwrap().success())
         .filter(|success| *success)
         .count();
-    assert!(s
-        .ok(&["status"])
-        .contains(&format!("Lines fed (lifetime): {successes}")));
+    let stats = s.ok(&["stats"]);
+    assert!(stats.contains(&format!("Manual lines fed: {successes}")));
+    assert!(stats.contains(&format!("Manual feeds recorded: {successes}")));
     s.ok(&["feed", "1"]);
 }
 
@@ -391,7 +498,7 @@ fn unavailable_repo_does_not_discard_successful_global_sync() {
     let out = s.cli(&["sync", "--global"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("1 new commit(s)"));
-    assert!(s.ok(&["status", "--global"]).contains("Commits spotted: 1"));
+    assert!(s.ok(&["stats", "--global"]).contains("Commits spotted: 1"));
     let before = fs::read(s.global()).unwrap();
     s.cli(&["sync", "--global"]);
     assert_eq!(before, fs::read(s.global()).unwrap());

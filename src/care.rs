@@ -59,15 +59,6 @@ pub fn mood(food: f64, mode: &str) -> Mood {
         Mood::VeryHungry
     }
 }
-pub fn duration(seconds: u64) -> String {
-    if seconds < 60 {
-        "less than a minute".into()
-    } else if seconds < 86400 {
-        format!("{}h {}m", seconds / 3600, seconds / 60 % 60)
-    } else {
-        format!("{}d {}h", seconds / 86400, seconds / 3600 % 24)
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
