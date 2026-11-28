@@ -336,6 +336,17 @@ fn hooks_feed_both_preserve_amends_and_uninstall_cleanly() {
     assert!(s.ok(&["sync"]).contains("0 new commit(s)"));
     assert!(s.ok(&["stats", "--global"]).contains("Commits spotted: 1"));
     assert_eq!(s.ok(&["stats"]).matches("Lifetime XP: 16").count(), 2);
+    // Revisit the rewrite from before the first commit to exercise the saved alias.
+    let amended = s.git(&["rev-parse", "HEAD"]);
+    let state = fs::read_to_string(s.global()).unwrap();
+    assert_eq!(
+        state.lines().filter(|row| row.starts_with("S\t")).count(),
+        1
+    );
+    let rewind = state.replace(&format!("\t{}\t", amended.trim()), "\t\t");
+    assert_ne!(rewind, state);
+    fs::write(s.global(), rewind).unwrap();
+    assert!(s.ok(&["sync", "--global"]).contains("0 new commit(s)"));
     let before = fs::read(s.global()).unwrap();
     s.ok(&["hook", "push"]);
     assert_eq!(before, fs::read(s.global()).unwrap());
@@ -343,6 +354,84 @@ fn hooks_feed_both_preserve_amends_and_uninstall_cleanly() {
     assert!(s
         .ok(&["hooks", "status"])
         .contains("post-commit: not installed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_batches_only_git_metadata_and_statistics() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = Sandbox::new();
+    s.setup();
+    s.ok(&["init", "M"]);
+    s.ok(&["init", "R", "--repo"]);
+    s.commit("original", "one\ntwo\n");
+    let main = s.git(&["branch", "--show-current"]);
+    s.git(&["switch", "-qc", "side"]);
+    let renamed = "odd\tname\nwith newline";
+    s.git(&["mv", "original", renamed]);
+    let repo = s.0.join("repo");
+    fs::write(repo.join("blank"), "").unwrap();
+    fs::write(repo.join("binary"), b"\0binary").unwrap();
+    s.git(&["add", "blank", "binary"]);
+    s.git(&["commit", "-qm", "Rename and add files"]);
+    s.git(&["commit", "--allow-empty", "-qm", "Empty"]);
+    s.git(&["switch", main.trim()]);
+    s.commit("on-main", "main\n");
+    s.git(&["merge", "--no-ff", "-qm", "Merge", "side"]);
+    for name in [renamed, "blank", "binary", "on-main"] {
+        fs::remove_file(repo.join(name)).unwrap();
+    }
+
+    let bin = s.0.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let shim = bin.join("git");
+    fs::write(
+        &shim,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$DEVAGATCHI_GIT_TRACE\"\nPATH=\"$DEVAGATCHI_REAL_PATH\" exec git \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let trace = s.0.join("git-trace");
+    let real_path = std::env::var("PATH").unwrap();
+    let out = s
+        .command(&["hook", "commit"])
+        .env("PATH", format!("{}:{real_path}", bin.display()))
+        .env("DEVAGATCHI_REAL_PATH", real_path)
+        .env("DEVAGATCHI_GIT_TRACE", &trace)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let output = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(output.matches("5 new commit(s), +3 / -0 lines").count(), 2);
+    assert_eq!(output.matches("+38 XP").count(), 2);
+    let trace = fs::read_to_string(trace).unwrap();
+    let calls: Vec<_> = trace
+        .lines()
+        .filter(|line| line.contains(" log "))
+        .collect();
+    assert_eq!(calls.len(), 1, "{trace}");
+    for flag in [
+        "--raw",
+        "--numstat",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-notes",
+    ] {
+        assert!(calls[0].split_whitespace().any(|arg| arg == flag));
+    }
+    assert!(!calls[0]
+        .split_whitespace()
+        .any(|arg| matches!(arg, "-p" | "--patch")));
+    for line in trace.lines() {
+        assert!(
+            [" rev-parse ", " rev-list ", " log "]
+                .iter()
+                .any(|verb| line.contains(verb)),
+            "Unexpected Git call: {line}"
+        );
+    }
+    assert_eq!(s.ok(&["stats"]).matches("Eligible new files: 3").count(), 2);
 }
 #[test]
 fn existing_hooks_and_shared_managers_are_untouched() {

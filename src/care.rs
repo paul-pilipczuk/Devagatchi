@@ -29,12 +29,10 @@ pub const GUIDE: &str = "FOOD & CARE
   Hooks feed after commits; sync catches missed work. Status never feeds.";
 pub fn earned(lines: u64) -> u64 {
     // Integer arithmetic: at 625 lines the daily reward is already saturated.
-    let scaled = lines.min(625) * 16;
-    (0..=100).rev().find(|n| n * n <= scaled).unwrap_or(0)
+    (lines.min(625) * 16).isqrt()
 }
 pub fn balanced_lines(lines: u64) -> u64 {
-    let scaled = lines.min(400) * 9;
-    (0..=60).rev().find(|n| n * n <= scaled).unwrap_or(0)
+    (lines.min(400) * 9).isqrt()
 }
 pub fn drain(food: f64, mode: &str, seconds: u64) -> f64 {
     (food - seconds as f64 * 100.0 / period(mode) as f64).max(0.0)

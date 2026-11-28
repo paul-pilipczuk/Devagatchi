@@ -1,5 +1,6 @@
 use crate::{now, state::Binding};
 use std::{
+    collections::HashSet,
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -116,6 +117,21 @@ pub fn head(root: &str) -> Result<String, String> {
         }
     }
 }
+pub fn tip(root: &str) -> Result<(String, Option<String>), String> {
+    let Ok(tip) = run(
+        root,
+        &["rev-list", "--max-count=1", "--parents", "HEAD", "--"],
+    ) else {
+        // The normal head lookup handles an unborn branch or a missing checkout.
+        return Ok((head(root)?, None));
+    };
+    let mut fields = tip.split_whitespace();
+    let id = fields.next().ok_or("Missing checkout commit")?;
+    // An empty parent denotes a root commit. A merge still needs a full range scan.
+    let parent = fields.next().unwrap_or("");
+    let direct_parent = fields.next().is_none().then(|| parent.to_owned());
+    Ok((id.to_owned(), direct_parent))
+}
 pub fn binding(path: &str) -> Result<Binding, String> {
     let root = root(path)?;
     let common = common(&root)?;
@@ -178,16 +194,119 @@ pub fn excluded(path: &str, custom: &[String]) -> bool {
         || name.ends_with(".min.js")
         || name.ends_with(".min.css")
         || name.ends_with(".map")
-        || custom
-            .iter()
-            .any(|p| path == p || path.starts_with(&format!("{}/", p.trim_end_matches('/'))))
+        || custom.iter().any(|p| {
+            path == p
+                || path
+                    .strip_prefix(p.trim_end_matches('/'))
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        })
 }
-pub fn stats(root: &str, id: &str, custom: &[String]) -> Result<(u64, u64, u64, u64), String> {
-    if !oid_or_empty(id) || id.is_empty() {
+pub type CommitStats = (u64, u64, u64, u64);
+const STATS_BATCH: usize = 64;
+
+pub fn stats(root: &str, ids: &[&str], custom: &[String]) -> Result<Vec<CommitStats>, String> {
+    if ids.iter().any(|id| id.is_empty() || !oid_or_empty(id)) {
         return Err("Invalid commit ID".into());
     }
+    let mut stats = Vec::with_capacity(ids.len());
+    for batch in ids.chunks(STATS_BATCH) {
+        match batch_stats(root, batch, custom) {
+            Ok(batch) => stats.extend(batch),
+            // Preserve per-commit output/time limits if a combined request is too large,
+            // and retain compatibility if Git doesn't support the combined output.
+            Err(_) => {
+                for id in batch {
+                    stats.push(single_stats(root, id, custom)?);
+                }
+            }
+        }
+    }
+    Ok(stats)
+}
+
+fn batch_stats(root: &str, ids: &[&str], custom: &[String]) -> Result<Vec<CommitStats>, String> {
+    // --raw provides change types and paths, while --numstat provides line counts.
+    // Neither output includes file contents, patches, or commit messages.
+    let mut args = vec![
+        "log",
+        "--no-walk=unsorted",
+        "--root",
+        "--diff-merges=off",
+        "-r",
+        "-M",
+        "-l1000",
+        "--ignore-all-space",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-show-signature",
+        "--no-notes",
+        "--no-color",
+        "--raw",
+        "--numstat",
+        "-z",
+        "--format=%x00%H %ct%x00",
+    ];
+    args.extend_from_slice(ids);
+    args.push("--");
+    let raw = bytes(root, &args)?;
+    let mut fields = raw.split(|b| *b == 0).peekable();
+    let mut stats = Vec::with_capacity(ids.len());
+    for id in ids {
+        if fields.next() != Some(&[][..]) {
+            return Err("Missing Git statistics separator".into());
+        }
+        let header = fields.next().ok_or("Missing commit metadata")?;
+        let timestamp = std::str::from_utf8(header)
+            .ok()
+            .and_then(|header| header.split_once(' '))
+            .filter(|(oid, _)| oid == id)
+            .and_then(|(_, timestamp)| timestamp.parse().ok())
+            .ok_or("Invalid commit metadata")?;
+        if fields.next() != Some(&[][..]) {
+            return Err("Invalid Git statistics separator".into());
+        }
+        let mut added_paths = HashSet::new();
+        while let Some(row) = fields.next_if(|row| row.starts_with(b":") || row.starts_with(b"\n:"))
+        {
+            let status = row
+                .rsplit(|b| *b == b' ')
+                .next()
+                .ok_or("Missing file status")?;
+            let path = next_path(&mut fields)?;
+            match status.first() {
+                Some(b'A') => {
+                    added_paths.insert(path);
+                }
+                Some(b'R' | b'C') => {
+                    next_path(&mut fields)?;
+                }
+                Some(b'D' | b'M' | b'T') => {}
+                _ => return Err("Invalid file status".into()),
+            }
+        }
+        let (added, deleted, files) =
+            parse_numstat(&mut fields, custom, |p| added_paths.contains(p))?;
+        stats.push((added, deleted, files, timestamp));
+    }
+    if fields.any(|row| !row.is_empty()) {
+        return Err("Unexpected Git statistics".into());
+    }
+    Ok(stats)
+}
+
+fn single_stats(root: &str, id: &str, custom: &[String]) -> Result<CommitStats, String> {
     // Read timestamp and parent IDs together; never request commit messages.
-    let metadata = run(root, &["show", "-s", "--format=%ct %P", id])?;
+    let metadata = run(
+        root,
+        &[
+            "show",
+            "-s",
+            "--no-notes",
+            "--no-show-signature",
+            "--format=%ct %P",
+            id,
+        ],
+    )?;
     let fields: Vec<_> = metadata.split_whitespace().collect();
     let timestamp = fields
         .first()
@@ -215,7 +334,8 @@ pub fn stats(root: &str, id: &str, custom: &[String]) -> Result<(u64, u64, u64, 
             id,
         ],
     )?;
-    let (added, deleted) = parse_stats(&raw, custom)?;
+    let (added, deleted, _) =
+        parse_numstat(&mut raw.split(|b| *b == 0).peekable(), custom, |_| false)?;
     let new_raw = bytes(
         root,
         &[
@@ -234,33 +354,36 @@ pub fn stats(root: &str, id: &str, custom: &[String]) -> Result<(u64, u64, u64, 
             id,
         ],
     )?;
-    let files = count_new_files(&new_raw, custom)?;
+    let (_, _, files) =
+        parse_numstat(&mut new_raw.split(|b| *b == 0).peekable(), custom, |_| true)?;
     Ok((added, deleted, files, timestamp))
 }
-fn parse_stats(raw: &[u8], custom: &[String]) -> Result<(u64, u64), String> {
-    let mut fields = raw.split(|b| *b == 0);
-    let (mut a, mut d) = (0u64, 0u64);
-    while let Some(row) = fields.next() {
-        if row.is_empty() {
-            continue;
-        }
+fn next_path<'a>(fields: &mut impl Iterator<Item = &'a [u8]>) -> Result<&'a [u8], String> {
+    fields
+        .next()
+        .filter(|path| !path.is_empty())
+        .ok_or("Missing Git path".into())
+}
+fn parse_numstat<'a>(
+    fields: &mut std::iter::Peekable<impl Iterator<Item = &'a [u8]>>,
+    custom: &[String],
+    is_new: impl Fn(&[u8]) -> bool,
+) -> Result<(u64, u64, u64), String> {
+    let (mut a, mut d, mut files) = (0u64, 0u64, 0u64);
+    while let Some(row) = fields.next_if(|row| !row.is_empty()) {
         let mut parts = row.splitn(3, |b| *b == b'\t');
         let add = parts.next().ok_or("Missing additions")?;
         let del = parts.next().ok_or("Missing deletions")?;
         let path = parts.next().ok_or("Missing path")?;
-        let mut paths = vec![path];
-        if path.is_empty() {
-            paths = vec![
-                fields.next().ok_or("Missing old path")?,
-                fields.next().ok_or("Missing new path")?,
-            ];
-        }
-        if add == b"-"
-            || del == b"-"
-            || paths
-                .iter()
-                .any(|p| excluded(&String::from_utf8_lossy(p), custom))
-        {
+        let excluded_path = |p| excluded(&String::from_utf8_lossy(p), custom);
+        let excluded = if path.is_empty() {
+            let old = next_path(fields)?;
+            let new = next_path(fields)?;
+            excluded_path(old) || excluded_path(new)
+        } else {
+            excluded_path(path)
+        };
+        if add == b"-" || del == b"-" || excluded {
             continue;
         }
         let number = |b: &[u8]| -> Result<u64, String> {
@@ -271,39 +394,28 @@ fn parse_stats(raw: &[u8], custom: &[String]) -> Result<(u64, u64), String> {
         };
         a = a.checked_add(number(add)?).ok_or("Too many additions")?;
         d = d.checked_add(number(del)?).ok_or("Too many deletions")?;
-    }
-    Ok((a, d))
-}
-fn count_new_files(raw: &[u8], custom: &[String]) -> Result<u64, String> {
-    let mut count = 0u64;
-    for row in raw.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-        let mut parts = row.splitn(3, |b| *b == b'\t');
-        let add = parts.next().ok_or("Missing additions")?;
-        let del = parts.next().ok_or("Missing deletions")?;
-        let path = parts.next().ok_or("Missing path")?;
-        if path.is_empty() {
-            return Err("Invalid added file path".into());
-        }
-        if add != b"-" && del != b"-" && !excluded(&String::from_utf8_lossy(path), custom) {
-            count = count.saturating_add(1);
+        if !path.is_empty() && is_new(path) {
+            files += 1;
         }
     }
-    Ok(count)
+    Ok((a, d, files))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn stats_are_nul_safe() {
+        let parse = |raw: &[u8], new| {
+            parse_numstat(&mut raw.split(|b| *b == 0).peekable(), &[], |_| new).unwrap()
+        };
         assert_eq!(
-            parse_stats(b"2\t3\tfile\nwith\ttabs\0-\t-\tbinary\0", &[]).unwrap(),
-            (2, 3)
+            parse(b"2\t3\tfile\nwith\ttabs\0-\t-\tbinary\0", false),
+            (2, 3, 0)
         );
-        assert_eq!(parse_stats(b"1\t0\t\0old\0new\0", &[]).unwrap(), (1, 0));
-        assert_eq!(parse_stats(b"100\t0\tCargo.lock\0", &[]).unwrap(), (0, 0));
+        assert_eq!(parse(b"1\t0\t\0old\0new\0", true), (1, 0, 0));
         assert_eq!(
-            count_new_files(b"0\t0\tempty\0-\t-\tbinary\x0010\t0\tCargo.lock\0", &[]).unwrap(),
-            1
+            parse(b"0\t0\tempty\0-\t-\tbinary\x0010\t0\tCargo.lock\0", true),
+            (0, 0, 1)
         );
     }
 }

@@ -168,9 +168,9 @@ Recorded amendment/rebase mappings mark rewritten commits as already handled, wi
 - No daemon, background watcher, polling, network calls, or runtime packages.
 - One short-lived hook supervisor/worker. Hook work has a 1-second budget; failures never reject Git operations. On Unix a timed-out worker and its Git subprocess group are terminated. A later `sync --catch-up` retries unfinished work.
 - Normal sync refuses ranges above 200 commits. Explicit catch-up processes 200 unprocessed commits per repository per call. Individual Git subprocesses have a 5-second limit and output is capped at 16 MiB. Large files/history can be deferred or rejected rather than consuming unbounded resources.
-- Statistics are reused between pets when exclusions match. Git only computes diffs for unprocessed commits; status does not diff files.
+- Devagatchi asks Git for statistics on unprocessed commits in batches and reuses the results between pets with matching exclusions. A commit directly on the saved checkpoint skips the history range scan.
 - OS file locks and atomic replacement protect concurrent updates. A crash releases the lock automatically; the small `.lock` file can remain and is not evidence of a stuck process.
-- Lifetime activity and XP use one totals record per pet, saved together with the existing activity ledger. The ledger still grows with tracked activity to support food replay and commit deduplication.
+- Lifetime activity and XP use one totals record per pet. The activity ledger keeps one copy of each recorded commit ID and retains separate IDs for recognized rewrites. The ledger supports food replay and commit deduplication.
 
 ## Upgrading to 0.4.2
 
@@ -184,7 +184,7 @@ The first state-changing operation writes the new format and keeps a `.v1.bak` c
 
 ## Privacy
 
-**Version 0.4 changes the privacy boundary:** Git reads committed file contents locally to calculate line statistics. Devagatchi requests numeric diff statistics and paths, not patches; it filters paths then stores counts and commit metadata. Uncommitted source is not scanned. External diff helpers and text conversion are disabled, and lazy fetching is disabled so missing Git objects cause an error rather than a download.
+**Version 0.4 changes the privacy boundary:** Git reads committed file contents locally to calculate line statistics. Devagatchi's hooks and sync request numeric counts, paths, and change metadata from Git. Devagatchi filters the paths and stores counts and commit metadata. Source files, patches, and commit messages stay out of the app. External diff helpers, text conversion, and lazy fetching are disabled.
 
 State includes local repository paths and is not encrypted. Keep it private if those paths are sensitive. Devagatchi has no network code, analytics, or AI runtime. Git push itself can use the network independently of the pet.
 
