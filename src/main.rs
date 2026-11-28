@@ -48,14 +48,25 @@ fn parse(args: Vec<String>) -> Result<(Vec<String>, Scope), String> {
     Ok((rest, scope))
 }
 fn paths(scope: Scope, mutating: bool) -> Result<Vec<(String, PathBuf)>, String> {
+    let root = if scope == Scope::Global {
+        None
+    } else {
+        git::root(".").ok()
+    };
+    paths_at(scope, mutating, root.as_deref())
+}
+fn paths_at(
+    scope: Scope,
+    mutating: bool,
+    root: Option<&str>,
+) -> Result<Vec<(String, PathBuf)>, String> {
     let global = state::global_path()?;
-    let repo = git::root(".").ok().map(|r| state::local_path(&r));
     let mut items = vec![];
     if scope != Scope::Repo && global.exists() {
         items.push(("Global".into(), global));
     }
     if scope != Scope::Global {
-        if let Some(p) = repo.filter(|p| p.exists()) {
+        if let Some(p) = root.map(state::local_path).filter(|p| p.exists()) {
             items.push(("Repository".into(), p));
         }
     }
@@ -152,6 +163,18 @@ fn stats(label: &str, pet: &Pet) {
     }
     println!("Connected repositories: {}", pet.repos.len());
 }
+fn display_pets(pets: Vec<(String, PathBuf)>, detailed: bool) -> Result<(), String> {
+    for (label, path) in pets {
+        let _guard = Guard::acquire(&path)?;
+        let pet = Pet::load(&path)?;
+        if detailed {
+            stats(&label, &pet);
+        } else {
+            status(&label, &pet);
+        }
+    }
+    Ok(())
+}
 fn initialize(args: &[String], scope: Scope) -> Result<(), String> {
     if !(2..=4).contains(&args.len()) || scope == Scope::Both {
         return Err(
@@ -202,15 +225,15 @@ fn connect() -> Result<(), String> {
     Ok(())
 }
 fn sync_selected(scope: Scope, catch_up: bool) -> Result<(), String> {
-    let root = git::root(".").ok();
     let only = if scope == Scope::Global {
         None
     } else {
-        root.as_deref()
+        git::root(".").ok()
     };
+    let only = only.as_deref();
     let mut cache = activity::Cache::default();
     let mut errors = vec![];
-    for (label, path) in paths(scope, false)? {
+    for (label, path) in paths_at(scope, false, only)? {
         let result = (|| -> Result<(), String> {
             let _guard = Guard::acquire(&path)?;
             let mut pet = Pet::load(&path)?;
@@ -221,15 +244,22 @@ fn sync_selected(scope: Scope, catch_up: bool) -> Result<(), String> {
                 return Ok(());
             }
             let before_heads: Vec<_> = pet.repos.iter().map(|r| r.head.clone()).collect();
-            let before = pet.view(now()).earned;
             let before_xp = pet.lifetime.xp;
+            let before_events = pet.events.len();
             let report = if catch_up {
                 activity::catch_up(&mut pet, only, &mut cache)
             } else {
                 activity::sync(&mut pet, only, &mut cache)
             };
-            let after = pet.view(now());
-            let earned = after.earned.saturating_sub(before);
+            let time = now();
+            let after = pet.view(time);
+            let earned = if report.commits > 0 {
+                after
+                    .earned
+                    .saturating_sub(pet.view_events(time, before_events).earned)
+            } else {
+                0
+            };
             let xp = pet.lifetime.xp - before_xp;
             if report.commits > 0 || pet.repos.iter().map(|r| &r.head).ne(before_heads.iter()) {
                 pet.save(&path)?;
@@ -257,7 +287,7 @@ fn sync_selected(scope: Scope, catch_up: bool) -> Result<(), String> {
 }
 
 fn run() -> Result<(), String> {
-    let (mut args, scope) = parse(env::args().skip(1).collect())?;
+    let (args, scope) = parse(env::args().skip(1).collect())?;
     if args.len() == 1 && matches!(args[0].as_str(), "--version" | "-V") {
         println!("devagatchi {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -275,10 +305,10 @@ fn run() -> Result<(), String> {
         return help::show(args.get(1).map(String::as_str));
     }
     if args.is_empty() {
-        if paths(scope, false).is_err() {
-            return help::show(None);
-        }
-        args.push("status".into());
+        return match paths(scope, false) {
+            Ok(pets) => display_pets(pets, false),
+            Err(_) => help::show(None),
+        };
     }
     match args[0].as_str() {
         "init" => initialize(&args, scope),
@@ -301,18 +331,12 @@ fn run() -> Result<(), String> {
         "hook" if args.len() >= 2 && scope == Scope::Auto => hooks::invoke(&args[1..]),
         "__hook-worker" if args.len() >= 2 && scope == Scope::Auto => match args[1].as_str() {
             "commit" => sync_selected(Scope::Auto, false),
-            "push" => {
-                for (label, path) in paths(Scope::Auto, false)? {
-                    let _guard = Guard::acquire(&path)?;
-                    status(&label, &Pet::load(&path)?);
-                }
-                Ok(())
-            }
+            "push" => display_pets(paths(Scope::Auto, false)?, false),
             "rewrite" => {
                 let root = git::root(".")?;
                 let mappings = hooks::mappings()?;
                 let mut errors = vec![];
-                for (label, path) in paths(Scope::Auto, false)? {
+                for (label, path) in paths_at(Scope::Auto, false, Some(&root))? {
                     let result = (|| -> Result<(), String> {
                         let _guard = Guard::acquire(&path)?;
                         let mut pet = Pet::load(&path)?;
@@ -339,7 +363,7 @@ fn run() -> Result<(), String> {
         "reconcile" if args.len() == 1 => {
             let root = git::root(".")?;
             let head = git::head(&root)?;
-            for (label, path) in paths(scope, false)? {
+            for (label, path) in paths_at(scope, false, Some(&root))? {
                 let _guard = Guard::acquire(&path)?;
                 let mut pet = Pet::load(&path)?;
                 for repo in &mut pet.repos {
@@ -355,16 +379,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "status" | "stats" if args.len() == 1 => {
-            for (label, path) in paths(scope, false)? {
-                let _guard = Guard::acquire(&path)?;
-                let pet = Pet::load(&path)?;
-                if args[0] == "stats" {
-                    stats(&label, &pet);
-                } else {
-                    status(&label, &pet);
-                }
-            }
-            Ok(())
+            display_pets(paths(scope, false)?, args[0] == "stats")
         }
         "feed" | "mode" | "pet" | "color" | "exclude" if args.len() == 2 => {
             let value = &args[1];

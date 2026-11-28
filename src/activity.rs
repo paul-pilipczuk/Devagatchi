@@ -7,7 +7,8 @@ use std::collections::HashMap;
 pub const BATCH: usize = 200;
 #[derive(Default)]
 pub struct Cache {
-    stats: HashMap<String, (u64, u64, u64, u64)>,
+    stats: HashMap<String, git::CommitStats>,
+    tips: HashMap<String, (String, Option<String>)>,
 }
 #[derive(Default)]
 pub struct Report {
@@ -68,7 +69,14 @@ fn sync_repositories(
 
 fn prepare(pet: &Pet, index: usize, cache: &mut Cache, catch_up: bool) -> Result<Batch, String> {
     let repo = &pet.repos[index];
-    let head = git::head(&repo.root)?;
+    let (head, direct_parent) = match cache.tips.get(&repo.root) {
+        Some(tip) => tip.clone(),
+        None => {
+            let tip = git::tip(&repo.root)?;
+            cache.tips.insert(repo.root.clone(), tip.clone());
+            tip
+        }
+    };
     if head.is_empty() || head == repo.head {
         return Ok(Batch {
             events: vec![],
@@ -76,58 +84,85 @@ fn prepare(pet: &Pet, index: usize, cache: &mut Cache, catch_up: bool) -> Result
             pending: false,
         });
     }
-    if !repo.head.is_empty() {
-        git::run(&repo.root, &["merge-base", "--is-ancestor", &repo.head, &head])
-            .map_err(|_| "History changed or was rewritten. No automatic reward: use `devagatchi reconcile` in that checkout to baseline current history without feeding.".to_string())?;
-    }
-    let exclusion = format!("^{}", repo.head);
-    let limit = format!("--max-count={}", BATCH + 1);
-    let mut args = vec!["rev-list", "--topo-order", "--reverse"];
-    if !catch_up {
-        args.push(&limit);
-    }
-    args.push(&head);
-    if !repo.head.is_empty() {
-        args.push(&exclusion);
-    }
-    // Explicit catch-up may read the ID list, subject to git::bytes' 16 MiB limit.
-    // Only BATCH unseen commits have statistics computed on each invocation.
-    let listing = git::run(&repo.root, &args)?;
-    let all: Vec<_> = listing.lines().collect();
-    if !catch_up && all.len() > BATCH {
+    let listing = if direct_parent.as_deref() == Some(repo.head.as_str()) {
+        // An ordinary commit directly on the checkpoint is the entire range.
+        head.clone()
+    } else {
+        pending_history(&repo.root, &repo.head, &head, catch_up)?
+    };
+    if !catch_up && listing.lines().count() > BATCH {
         return Err(format!("More than {BATCH} pending commits. Use `devagatchi sync --catch-up`, or reconcile to baseline without feeding."));
     }
-    let ids: Vec<_> = all
-        .into_iter()
-        .filter(|id| !pet.seen.contains(&format!("{}:{id}", repo.common)))
+    let ids: Vec<_> = listing
+        .lines()
+        .map(|id| (id, format!("{}:{id}", repo.common)))
+        .filter(|(_, key)| !pet.seen.contains(key))
+        .take(BATCH + 1)
         .collect();
-    let mut events = vec![];
-    for id in ids.iter().take(BATCH) {
-        let key = format!("{}:{id}", repo.common);
-        let cache_key = format!("{}:{:?}", key, pet.excludes);
-        let (added, deleted, files, timestamp) = match cache.stats.get(&cache_key) {
-            Some(stats) => *stats,
-            None => {
-                let stats = git::stats(&repo.root, id, &pet.excludes)?;
-                cache.stats.insert(cache_key, stats);
-                stats
-            }
-        };
-        events.push(Event {
-            key,
-            at: timestamp.max(repo.since).min(now()),
-            added,
-            deleted,
-            files,
-            kind: "b".into(),
-        });
-    }
     let pending = ids.len() > BATCH;
+    let requests: Vec<_> = ids
+        .into_iter()
+        .take(BATCH)
+        .map(|(id, key)| {
+            let cache_key = format!("{key}:{:?}", pet.excludes);
+            (id, key, cache_key)
+        })
+        .collect();
+    let (missing_ids, missing_keys): (Vec<_>, Vec<_>) = requests
+        .iter()
+        .filter(|(_, _, cache_key)| !cache.stats.contains_key(cache_key))
+        .map(|(id, _, cache_key)| (*id, cache_key.clone()))
+        .unzip();
+    cache.stats.extend(missing_keys.into_iter().zip(git::stats(
+        &repo.root,
+        &missing_ids,
+        &pet.excludes,
+    )?));
+    let time = now();
+    let events = requests
+        .into_iter()
+        .map(|(_, key, cache_key)| {
+            let (added, deleted, files, timestamp) = cache.stats[&cache_key];
+            Event {
+                key,
+                at: timestamp.max(repo.since).min(time),
+                added,
+                deleted,
+                files,
+                kind: "b".into(),
+            }
+        })
+        .collect();
     Ok(Batch {
         events,
         head: if pending { repo.head.clone() } else { head },
         pending,
     })
+}
+
+fn pending_history(
+    root: &str,
+    previous: &str,
+    head: &str,
+    catch_up: bool,
+) -> Result<String, String> {
+    if !previous.is_empty() {
+        git::run(root, &["merge-base", "--is-ancestor", previous, head])
+            .map_err(|_| "History changed or was rewritten. No automatic reward: use `devagatchi reconcile` in that checkout to baseline current history without feeding.".to_string())?;
+    }
+    let exclusion = format!("^{previous}");
+    let limit = format!("--max-count={}", BATCH + 1);
+    let mut args = vec!["rev-list", "--topo-order", "--reverse"];
+    if !catch_up {
+        args.push(&limit);
+    }
+    args.push(head);
+    if !previous.is_empty() {
+        args.push(&exclusion);
+    }
+    // Explicit catch-up reads the ID list within Git's output cap. Statistics
+    // are still computed for at most BATCH unseen commits per repository.
+    git::run(root, &args)
 }
 
 pub fn rewrite(pet: &mut Pet, root: &str, mappings: &[(String, String)]) -> Result<(), String> {

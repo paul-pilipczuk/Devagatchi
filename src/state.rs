@@ -1,8 +1,9 @@
 use crate::{care, git, now, progress};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeSet, HashSet},
+    fmt::Write as _,
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -82,22 +83,32 @@ pub struct View {
     pub earned: u64,
 }
 pub fn encode(s: &str) -> String {
-    s.bytes().map(|b| format!("{b:02x}")).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut result = String::with_capacity(s.len() * 2);
+    for byte in s.bytes() {
+        result.push(char::from(HEX[usize::from(byte >> 4)]));
+        result.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    result
 }
 pub fn decode(s: &str) -> Result<String, String> {
-    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+    fn digit(byte: u8) -> Result<u8, String> {
+        match byte {
+            b'0'..=b'9' => Ok(byte - b'0'),
+            b'a'..=b'f' => Ok(byte - b'a' + 10),
+            b'A'..=b'F' => Ok(byte - b'A' + 10),
+            _ => Err("Invalid state encoding".into()),
+        }
+    }
+    let (pairs, tail) = s.as_bytes().as_chunks::<2>();
+    if !tail.is_empty() {
         return Err("Invalid state encoding".into());
     }
-    String::from_utf8(
-        (0..s.len())
-            .step_by(2)
-            .map(|i| {
-                u8::from_str_radix(&s[i..i + 2], 16)
-                    .map_err(|_| "Invalid state encoding".to_string())
-            })
-            .collect::<Result<Vec<_>, _>>()?,
-    )
-    .map_err(|_| "Invalid UTF-8 state".into())
+    let mut bytes = Vec::with_capacity(pairs.len());
+    for &[high, low] in pairs {
+        bytes.push((digit(high)? << 4) | digit(low)?);
+    }
+    String::from_utf8(bytes).map_err(|_| "Invalid UTF-8 state".into())
 }
 fn number(s: &str) -> Result<u64, String> {
     s.parse().map_err(|_| "Invalid number in pet state".into())
@@ -186,12 +197,16 @@ impl Pet {
         }
     }
     pub fn view(&self, time: u64) -> View {
+        self.view_events(time, self.events.len())
+    }
+    pub fn view_events(&self, time: u64, event_count: usize) -> View {
         let mut food = self.initial_food;
         let mut mode = self.initial_mode.clone();
         let mut at = self.start;
-        let mut days = BTreeMap::<u64, (u64, u64, u64, u64, u64)>::new();
+        let mut day = 0;
+        let mut daily = (0u64, 0u64, 0u64, 0u64, 0u64);
         let mut earned = 0u64;
-        let mut events: Vec<_> = self.events.iter().collect();
+        let mut events: Vec<_> = self.events[..event_count].iter().collect();
         // Stable ordering preserves consecutive settings changes in the same second.
         events.sort_by_key(|e| e.at);
         for e in events {
@@ -203,7 +218,12 @@ impl Pet {
                 continue;
             }
             let count = e.added.saturating_add(e.deleted);
-            let daily = days.entry(e.at / 86400).or_default();
+            // After the stable sort, all events for one UTC day are contiguous.
+            let event_day = e.at / 86400;
+            if event_day != day {
+                day = event_day;
+                daily = (0, 0, 0, 0, 0);
+            }
             let old_lines = daily.0;
             daily.0 = daily.0.saturating_add(count);
             let reward = if matches!(e.kind.as_str(), "b" | "u") {
@@ -249,15 +269,23 @@ impl Pet {
                 path.display()
             )
         })?;
-        let rows: Vec<_> = data.lines().collect();
-        if rows.first() == Some(&"devagatchi-v1") {
-            return Self::legacy(&rows);
-        }
-        if rows.len() < 3 || !matches!(rows[0], "devagatchi-v2" | "devagatchi-v3") {
-            return Err("Unrecognized pet state".into());
-        }
-        let fields: Vec<_> = rows[1].split('\t').collect();
-        let base: Vec<_> = rows[2].split('\t').collect();
+        let mut rows = data.lines();
+        let has_lifetime = match rows.next() {
+            Some("devagatchi-v1") => return Self::legacy(&data.lines().collect::<Vec<_>>()),
+            Some("devagatchi-v2") => false,
+            Some("devagatchi-v3") => true,
+            _ => return Err("Unrecognized pet state".into()),
+        };
+        let fields: Vec<_> = rows
+            .next()
+            .ok_or("Damaged pet state")?
+            .split('\t')
+            .collect();
+        let base: Vec<_> = rows
+            .next()
+            .ok_or("Damaged pet state")?
+            .split('\t')
+            .collect();
         if fields.len() != 3 || base.len() != 6 {
             return Err("Damaged pet state".into());
         }
@@ -277,10 +305,9 @@ impl Pet {
             seen: BTreeSet::new(),
             excludes: vec![],
         };
-        let has_lifetime = rows[0] == "devagatchi-v3";
-        let records = if has_lifetime {
+        if has_lifetime {
             let fields: Vec<_> = rows
-                .get(3)
+                .next()
                 .ok_or("Missing lifetime stats")?
                 .split('\t')
                 .collect();
@@ -298,14 +325,14 @@ impl Pet {
                 manual_lines: number(manual_lines)?,
                 xp: number(xp)?,
             };
-            &rows[4..]
         } else {
             pet.lifetime.commits = pet.old_commits;
             pet.lifetime.manual_lines = pet.old_lines;
-            &rows[3..]
-        };
-        for row in records {
-            let f: Vec<_> = row.split('\t').collect();
+        }
+        let mut f = Vec::with_capacity(7);
+        for row in rows {
+            f.clear();
+            f.extend(row.split('\t'));
             match f.as_slice() {
                 ["R", root, common, baseline, head, since] => {
                     if !git::oid_or_empty(baseline) || !git::oid_or_empty(head) {
@@ -361,7 +388,7 @@ impl Pet {
         pet.validate()?;
         Ok(pet)
     }
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self) -> Result<HashSet<&str>, String> {
         if self.name.trim().is_empty()
             || self.name.chars().any(char::is_control)
             || !valid_species(&self.species)
@@ -372,11 +399,11 @@ impl Pet {
         {
             return Err("Invalid pet settings".into());
         }
-        let mut keys = BTreeSet::new();
-        if self.events.iter().any(|e| !keys.insert(&e.key)) {
+        let mut keys = HashSet::with_capacity(self.events.len());
+        if self.events.iter().any(|e| !keys.insert(e.key.as_str())) {
             return Err("Duplicated activity record".into());
         }
-        Ok(())
+        Ok(keys)
     }
     fn legacy(p: &[&str]) -> Result<Self, String> {
         if !matches!(p.len(), 8 | 9 | 11) {
@@ -404,7 +431,7 @@ impl Pet {
         Ok(pet)
     }
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        self.validate()?;
+        let event_keys = self.validate()?;
         reject_symlink(path)?;
         let mut data = format!(
             "devagatchi-v3\n{}\t{}\t{}\n{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -440,28 +467,38 @@ impl Pet {
             );
         }
         for e in &self.events {
-            data += &format!(
-                "E\t{}\t{}\t{}\t{}\t{}{}\n",
+            write!(
+                data,
+                "E\t{}\t{}\t{}\t{}\t{}",
                 encode(&e.key),
                 e.at,
                 e.added,
                 e.deleted,
-                e.kind,
-                if matches!(e.kind.as_str(), "n" | "b") {
-                    format!("\t{}", e.files)
-                } else {
-                    String::new()
-                }
-            );
+                e.kind
+            )
+            .unwrap();
+            if matches!(e.kind.as_str(), "n" | "b") {
+                write!(data, "\t{}", e.files).unwrap();
+            }
+            data.push('\n');
         }
+        // Events already carry their commit identities. Keep standalone S rows for
+        // identities without an event, such as commits recognized by post-rewrite.
         for s in &self.seen {
-            data += &format!("S\t{}\n", encode(s));
+            if !event_keys.contains(s.as_str()) {
+                writeln!(data, "S\t{}", encode(s)).unwrap();
+            }
         }
         for x in &self.excludes {
             data += &format!("X\t{}\n", encode(x));
         }
         // Keep the original v1 save before the first migration. Never overwrite a backup.
-        if fs::read_to_string(path).is_ok_and(|s| s.starts_with("devagatchi-v1\n")) {
+        let mut header = [0; b"devagatchi-v1\n".len()];
+        if File::open(path)
+            .and_then(|mut file| file.read_exact(&mut header))
+            .is_ok()
+            && &header == b"devagatchi-v1\n"
+        {
             let backup = PathBuf::from(format!("{}.v1.bak", path.display()));
             reject_symlink(&backup)?;
             if !backup.exists() {
