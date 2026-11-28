@@ -1,4 +1,4 @@
-use crate::{care, git, now};
+use crate::{care, git, now, progress};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
@@ -24,6 +24,41 @@ pub struct Event {
     // b/u: balanced commit/manual; c/m: legacy commit/manual; n: prior bonus commit.
     pub kind: String,
 }
+impl Event {
+    fn is_commit(&self) -> bool {
+        matches!(self.kind.as_str(), "b" | "c" | "n")
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Lifetime {
+    pub commits: u64,
+    pub added: u64,
+    pub deleted: u64,
+    pub files: u64,
+    pub manual_feeds: u64,
+    pub manual_lines: u64,
+    pub xp: u64,
+}
+impl Lifetime {
+    fn record(&mut self, event: &Event) {
+        if event.is_commit() {
+            self.commits = self.commits.saturating_add(1);
+            self.added = self.added.saturating_add(event.added);
+            self.deleted = self.deleted.saturating_add(event.deleted);
+            self.files = self.files.saturating_add(event.files);
+            self.xp = self.xp.saturating_add(progress::commit_xp(
+                event.added,
+                event.deleted,
+                event.files,
+            ));
+        } else if matches!(event.kind.as_str(), "m" | "u") {
+            self.manual_feeds = self.manual_feeds.saturating_add(1);
+            self.manual_lines = self.manual_lines.saturating_add(event.added);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Pet {
     pub name: String,
@@ -35,6 +70,7 @@ pub struct Pet {
     pub old_commits: u64,
     pub old_meals: u64,
     pub old_lines: u64,
+    pub lifetime: Lifetime,
     pub repos: Vec<Binding>,
     pub events: Vec<Event>,
     pub seen: BTreeSet<String>,
@@ -44,8 +80,6 @@ pub struct View {
     pub food: f64,
     pub mode: String,
     pub earned: u64,
-    pub commits: u64,
-    pub lines: u64,
 }
 pub fn encode(s: &str) -> String {
     s.bytes().map(|b| format!("{b:02x}")).collect()
@@ -144,6 +178,7 @@ impl Pet {
             old_commits: 0,
             old_meals: 0,
             old_lines: 0,
+            lifetime: Lifetime::default(),
             repos: vec![repo],
             events: vec![],
             seen: BTreeSet::new(),
@@ -156,8 +191,6 @@ impl Pet {
         let mut at = self.start;
         let mut days = BTreeMap::<u64, (u64, u64, u64, u64, u64)>::new();
         let mut earned = 0u64;
-        let mut commits = self.old_commits;
-        let mut lines = self.old_lines;
         let mut events: Vec<_> = self.events.iter().collect();
         // Stable ordering preserves consecutive settings changes in the same second.
         events.sort_by_key(|e| e.at);
@@ -169,11 +202,7 @@ impl Pet {
                 mode = e.kind.clone();
                 continue;
             }
-            if matches!(e.kind.as_str(), "c" | "n" | "b") {
-                commits = commits.saturating_add(1);
-            }
             let count = e.added.saturating_add(e.deleted);
-            lines = lines.saturating_add(count);
             let daily = days.entry(e.at / 86400).or_default();
             let old_lines = daily.0;
             daily.0 = daily.0.saturating_add(count);
@@ -202,14 +231,16 @@ impl Pet {
             food = (food + meal as f64).min(100.);
         }
         food = care::drain(food, &mode, time.saturating_sub(at));
-        View {
-            food,
-            mode,
-            earned,
-            commits,
-            lines,
-        }
+        View { food, mode, earned }
     }
+    pub fn record_event(&mut self, event: Event) {
+        if event.is_commit() {
+            self.seen.insert(event.key.clone());
+        }
+        self.lifetime.record(&event);
+        self.events.push(event);
+    }
+
     pub fn load(path: &Path) -> Result<Self, String> {
         reject_symlink(path)?;
         let data = fs::read_to_string(path).map_err(|e| {
@@ -222,7 +253,7 @@ impl Pet {
         if rows.first() == Some(&"devagatchi-v1") {
             return Self::legacy(&rows);
         }
-        if rows.len() < 3 || rows[0] != "devagatchi-v2" {
+        if rows.len() < 3 || !matches!(rows[0], "devagatchi-v2" | "devagatchi-v3") {
             return Err("Unrecognized pet state".into());
         }
         let fields: Vec<_> = rows[1].split('\t').collect();
@@ -240,12 +271,40 @@ impl Pet {
             old_commits: number(base[3])?,
             old_meals: number(base[4])?,
             old_lines: number(base[5])?,
+            lifetime: Lifetime::default(),
             repos: vec![],
             events: vec![],
             seen: BTreeSet::new(),
             excludes: vec![],
         };
-        for row in &rows[3..] {
+        let has_lifetime = rows[0] == "devagatchi-v3";
+        let records = if has_lifetime {
+            let fields: Vec<_> = rows
+                .get(3)
+                .ok_or("Missing lifetime stats")?
+                .split('\t')
+                .collect();
+            let ["T", commits, added, deleted, files, manual_feeds, manual_lines, xp] =
+                fields.as_slice()
+            else {
+                return Err("Damaged lifetime stats".into());
+            };
+            pet.lifetime = Lifetime {
+                commits: number(commits)?,
+                added: number(added)?,
+                deleted: number(deleted)?,
+                files: number(files)?,
+                manual_feeds: number(manual_feeds)?,
+                manual_lines: number(manual_lines)?,
+                xp: number(xp)?,
+            };
+            &rows[4..]
+        } else {
+            pet.lifetime.commits = pet.old_commits;
+            pet.lifetime.manual_lines = pet.old_lines;
+            &rows[3..]
+        };
+        for row in records {
             let f: Vec<_> = row.split('\t').collect();
             match f.as_slice() {
                 ["R", root, common, baseline, head, since] => {
@@ -292,8 +351,11 @@ impl Pet {
         // Activity records also establish identity; a missing auxiliary S row cannot
         // make an already-recorded commit eligible for another meal.
         for event in &pet.events {
-            if matches!(event.kind.as_str(), "c" | "n" | "b") {
+            if event.is_commit() {
                 pet.seen.insert(event.key.clone());
+            }
+            if !has_lifetime {
+                pet.lifetime.record(event);
             }
         }
         pet.validate()?;
@@ -335,6 +397,8 @@ impl Pet {
         pet.old_commits = number(p[5])?;
         pet.old_lines = number(p[6])?;
         pet.old_meals = p.get(9).map(|s| number(s)).transpose()?.unwrap_or(0);
+        pet.lifetime.commits = pet.old_commits;
+        pet.lifetime.manual_lines = pet.old_lines;
         pet.initial_food = care::drain(100., p[2], now().saturating_sub(timestamp));
         pet.validate()?;
         Ok(pet)
@@ -343,7 +407,7 @@ impl Pet {
         self.validate()?;
         reject_symlink(path)?;
         let mut data = format!(
-            "devagatchi-v2\n{}\t{}\t{}\n{}\t{}\t{}\t{}\t{}\t{}\n",
+            "devagatchi-v3\n{}\t{}\t{}\n{}\t{}\t{}\t{}\t{}\t{}\n",
             encode(&self.name),
             self.species,
             self.color,
@@ -353,6 +417,17 @@ impl Pet {
             self.old_commits,
             self.old_meals,
             self.old_lines
+        );
+        let totals = &self.lifetime;
+        data += &format!(
+            "T\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            totals.commits,
+            totals.added,
+            totals.deleted,
+            totals.files,
+            totals.manual_feeds,
+            totals.manual_lines,
+            totals.xp
         );
         for r in &self.repos {
             data += &format!(
@@ -385,7 +460,7 @@ impl Pet {
         for x in &self.excludes {
             data += &format!("X\t{}\n", encode(x));
         }
-        // Keep the original v1 save before the first v2 write. Never overwrite a backup.
+        // Keep the original v1 save before the first migration. Never overwrite a backup.
         if fs::read_to_string(path).is_ok_and(|s| s.starts_with("devagatchi-v1\n")) {
             let backup = PathBuf::from(format!("{}.v1.bak", path.display()));
             reject_symlink(&backup)?;
@@ -435,6 +510,7 @@ mod tests {
             old_commits: 0,
             old_meals: 0,
             old_lines: 0,
+            lifetime: Lifetime::default(),
             repos: vec![],
             events: vec![],
             seen: BTreeSet::new(),

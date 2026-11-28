@@ -10,6 +10,7 @@ mod care;
 mod git;
 mod help;
 mod hooks;
+mod progress;
 mod state;
 use state::{Event, Guard, Pet};
 pub fn now() -> u64 {
@@ -80,10 +81,19 @@ fn paint(text: &str, color: &str) -> String {
     }
     text.into()
 }
+const BAR_WIDTH: usize = 20;
+fn bar(filled: usize) -> String {
+    format!("[{}{}]", "#".repeat(filled), "-".repeat(BAR_WIDTH - filled))
+}
+
 fn status(label: &str, pet: &Pet) {
     let v = pet.view(now());
+    show_status(label, pet, &v);
+}
+
+fn show_status(label: &str, pet: &Pet, v: &state::View) {
     let mood = care::mood(v.food, &v.mode);
-    let filled = (v.food / 5.).floor() as usize;
+    let filled = (v.food * BAR_WIDTH as f64 / 100.).floor() as usize;
     let compact = env::var_os("DEVAGATCHI_HOOK").is_some() && !std::io::stdout().is_terminal();
     if !compact {
         println!("{}", paint(&art::portrait(&pet.species, mood), &pet.color));
@@ -91,12 +101,7 @@ fn status(label: &str, pet: &Pet) {
     println!(
         "{}",
         paint(
-            &format!(
-                "Food [{}{}] {:.0}/100",
-                "#".repeat(filled),
-                "-".repeat(20 - filled),
-                v.food
-            ),
+            &format!("Food {} {:.0}/100", bar(filled), v.food),
             &pet.color
         )
     );
@@ -107,23 +112,44 @@ fn status(label: &str, pet: &Pet) {
         mood.label(),
         v.mode
     );
-    if compact {
-        return;
+}
+
+fn stats(label: &str, pet: &Pet) {
+    let totals = &pet.lifetime;
+    let level = progress::level_progress(totals.xp);
+    println!("{} the {} · {label} pet", pet.name, pet.species);
+    println!("Level {}", level.level);
+    let xp_bar = if level.level == progress::MAX_LEVEL {
+        format!("XP {} Max level", bar(BAR_WIDTH))
+    } else {
+        let filled = (level.earned * BAR_WIDTH as u64 / level.needed) as usize;
+        format!(
+            "XP {} {}/{} to level {}",
+            bar(filled),
+            level.earned,
+            level.needed,
+            level.level + 1
+        )
+    };
+    println!("{}", paint(&xp_bar, &pet.color));
+    println!("Lifetime XP: {}", totals.xp);
+    if level.level == progress::MAX_LEVEL {
+        println!("Bonus XP: {}", level.earned);
     }
-    let seconds = (v.food * care::period(&v.mode) as f64 / 100.).ceil() as u64;
+    println!("Commits spotted: {}", totals.commits);
     println!(
-        "Empty in: {}{}",
-        care::duration(seconds),
-        if v.mode == "cozy" {
-            " · Cozy pets never become hungry"
-        } else {
-            ""
-        }
+        "Git lines changed: {} (+{} / -{})",
+        totals.added.saturating_add(totals.deleted),
+        totals.added,
+        totals.deleted
     );
-    println!(
-        "Commits spotted: {}\nLines fed (lifetime): {}\nFood earned: {} · Legacy commit meals: {}",
-        v.commits, v.lines, v.earned, pet.old_meals
-    );
+    println!("Eligible new files: {}", totals.files);
+    println!("Manual lines fed: {}", totals.manual_lines);
+    println!("Manual feeds recorded: {}", totals.manual_feeds);
+    println!("Food earned: {}", pet.view(now()).earned);
+    if pet.old_meals > 0 {
+        println!("Legacy commit meals: {}", pet.old_meals);
+    }
     println!("Connected repositories: {}", pet.repos.len());
 }
 fn initialize(args: &[String], scope: Scope) -> Result<(), String> {
@@ -196,20 +222,23 @@ fn sync_selected(scope: Scope, catch_up: bool) -> Result<(), String> {
             }
             let before_heads: Vec<_> = pet.repos.iter().map(|r| r.head.clone()).collect();
             let before = pet.view(now()).earned;
+            let before_xp = pet.lifetime.xp;
             let report = if catch_up {
                 activity::catch_up(&mut pet, only, &mut cache)
             } else {
                 activity::sync(&mut pet, only, &mut cache)
             };
-            let earned = pet.view(now()).earned.saturating_sub(before);
+            let after = pet.view(now());
+            let earned = after.earned.saturating_sub(before);
+            let xp = pet.lifetime.xp - before_xp;
             if report.commits > 0 || pet.repos.iter().map(|r| &r.head).ne(before_heads.iter()) {
                 pet.save(&path)?;
             }
-            println!("{label}: {} new commit(s), +{} / -{} lines, +{earned} food earned. Excess food is not banked.",report.commits,report.added,report.deleted);
+            println!("{label}: {} new commit(s), +{} / -{} lines, +{earned} food earned, +{xp} XP. Excess food is not banked.",report.commits,report.added,report.deleted);
             if report.pending {
                 println!("More history remains; run sync --catch-up again.");
             }
-            status(&label, &pet);
+            show_status(&label, &pet, &after);
             if report.errors.is_empty() {
                 Ok(())
             } else {
@@ -325,10 +354,15 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
-        "status" if args.len() == 1 => {
+        "status" | "stats" if args.len() == 1 => {
             for (label, path) in paths(scope, false)? {
                 let _guard = Guard::acquire(&path)?;
-                status(&label, &Pet::load(&path)?);
+                let pet = Pet::load(&path)?;
+                if args[0] == "stats" {
+                    stats(&label, &pet);
+                } else {
+                    status(&label, &pet);
+                }
             }
             Ok(())
         }
@@ -373,8 +407,9 @@ fn run() -> Result<(), String> {
                     }
                     _ => {
                         let at = now();
-                        pet.events.push(Event {
-                            key: format!("manual:{}:{}", at, pet.events.len()),
+                        let key = format!("manual:{}:{}", at, pet.events.len());
+                        pet.record_event(Event {
+                            key,
                             at,
                             added: count,
                             deleted: 0,

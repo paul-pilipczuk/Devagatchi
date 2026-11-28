@@ -26,7 +26,7 @@ devagatchi hooks install
 devagatchi color magenta --global
 ```
 
-Now use `git commit` normally. The post-commit hook feeds your pet and displays its food bar. If an agent bypasses hooks, run `devagatchi sync` to catch up. No background process is required.
+Now use `git commit` normally. The post-commit hook feeds your pet, awards XP for eligible changes, and displays the food bar. If an agent bypasses hooks, run `devagatchi sync` to catch up. No background process is required.
 
 If you already have a global pet, skip `init` and run `hooks install` in each repository you want connected. Existing history is the baseline when a new repository is connected; it is not rewarded. An already-connected repository retains its pending work.
 
@@ -100,13 +100,33 @@ A full bar lasts **72 hours in cozy** or **24 hours in traditional** with no fur
 
 Cozy pets never become hungry. Neither mode causes death or lost progress. Feeding adds food rather than resetting a timer. Switching mode applies the old decay rate up to the change, then the new rate going forward. It does not refill food.
 
-The current mood controls the animal's expression. The food bar appears directly under the portrait. Status shows the estimated time to empty and lifetime statistics. Colors appear in interactive terminals; redirected output, `TERM=dumb`, and a nonempty `NO_COLOR` disable them. Hooks show compact output to noninteractive clients such as agents.
+The current mood controls the animal's expression. `devagatchi status` shows the portrait, food bar, mood, and care mode. Colors appear in interactive terminals. Redirected output, `TERM=dumb`, and a nonempty `NO_COLOR` disable them. Hooks show compact output to noninteractive clients such as agents.
+
+## XP and lifetime stats
+
+`devagatchi stats` shows each applicable pet's level, XP progress to the next level, and lifetime totals. Git additions, deletions, and eligible new files are counted separately from manual feeding. Both global and repository pets can earn the full XP for the same commit.
+
+Each newly tracked commit with at least one eligible changed line or new file earns **10 base XP**, plus **a logarithmic line bonus** of `floor(log2(1 + changed lines))` (up to 12 XP) and **2 XP per eligible new file** (up to 6 XP). A one-line edit earns 11 XP, a 25-line new file earns 16 XP, and a single commit can earn up to 28 XP. Commits with no eligible changes still count in lifetime commits. Manual feeds, empty commits, and merges with no eligible statistics award zero XP.
+
+XP is independent of food and care mode. It keeps accumulating when the food bar is full or the daily food cap has been reached. Repeated syncs and recognized rewrites preserve the existing commit's award.
+
+Pets start at level 1. Level 2 takes 30 XP, and each following level costs 11.5% more than the previous one, with the increase rounded up. The bar shows XP earned within the current level. At level 100 the bar stays full and further XP counts toward both lifetime XP and uncapped bonus XP.
+
+| Level | Total XP required |
+| ---: | ---: |
+| 2 | 30 |
+| 10 | 454 |
+| 25 | 3,621 |
+| 50 | 60,592 |
+| 75 | 928,190 |
+| 100 | 14,118,117 |
 
 ## Commands
 
 | Command | Behavior |
 | --- | --- |
 | `devagatchi` / `devagatchi status` | Show applicable global and repository pets |
+| `devagatchi stats` | Show XP progress and lifetime activity for applicable pets |
 | `devagatchi init Mochi --global` | Adopt a global pet and connect this repo |
 | `devagatchi init Scout --repo` | Adopt a pet in this checkout |
 | `devagatchi connect` | Connect this checkout to the global pet |
@@ -126,7 +146,7 @@ The current mood controls the animal's expression. The food bar appears directly
 | `devagatchi hooks uninstall` | Remove only unchanged hooks owned by Devagatchi |
 | `devagatchi --help` / `devagatchi help sync` | Full help / command-specific help |
 
-Use `--global`, `--repo`, or `--both` for status and settings. If both pets exist, manual feeding and settings changes require an explicit scope. `--both` requires both pets. Automatic Git feeding updates each pet independently: if one is busy, a later sync can retry it without feeding the other twice. A global sync saves progress from healthy repositories even if another connected repository is unavailable; the command reports the failed repositories and exits with an error so you can retry them.
+Use `--global`, `--repo`, or `--both` for status, stats, and settings. If both pets exist, manual feeding and settings changes require an explicit scope. `--both` requires both pets. Automatic Git feeding updates each pet independently: if one is busy, a later sync can retry it without feeding the other twice. A global sync saves progress from healthy repositories even if another connected repository is unavailable; the command reports the failed repositories and exits with an error so you can retry them.
 
 ## Hooks, history, and resource use
 
@@ -150,13 +170,17 @@ Recorded amendment/rebase mappings mark rewritten commits as already handled, wi
 - Normal sync refuses ranges above 200 commits. Explicit catch-up processes 200 unprocessed commits per repository per call. Individual Git subprocesses have a 5-second limit and output is capped at 16 MiB. Large files/history can be deferred or rejected rather than consuming unbounded resources.
 - Statistics are reused between pets when exclusions match. Git only computes diffs for unprocessed commits; status does not diff files.
 - OS file locks and atomic replacement protect concurrent updates. A crash releases the lock automatically; the small `.lock` file can remain and is not evidence of a stuck process.
-- The on-disk ledger grows with tracked activity, and local status/reward calculation reads that ledger. There is no database server. This first version does not yet compact old ledger entries.
+- Lifetime activity and XP use one totals record per pet, saved together with the existing activity ledger. The ledger still grows with tracked activity to support food replay and commit deduplication.
+
+## Upgrading to 0.4.2
+
+Existing 0.4 pets get XP for eligible commit activity already recorded in their saves. Older records that lack new-file counts receive credit for their recorded lines. The app reads those records locally without rescanning Git. `status` and `stats` leave the save untouched. The first command that writes the save also stores the lifetime totals in the new format. Older binaries require an older save format.
 
 ## Upgrading from 0.3
 
 Existing global pets are recognized automatically. Name, appearance, color, tracked repository, and lifetime totals are retained. Initial food is derived from the old last-fed timestamp using the chosen mode's full-bar duration; the previous timed moods are replaced by food-level moods.
 
-The first state-changing operation writes the new format and keeps a `.v1.bak` copy of the original save. Status alone does not migrate the file. Old binaries cannot read the new format. Legacy totals remain historical totals and do not consume the new daily food allowance. No pet needs to be recreated.
+The first state-changing operation writes the new format and keeps a `.v1.bak` copy of the original save. The 0.3 save knew how many commits were spotted and lines were fed manually. Those totals carry forward. XP starts with eligible commit activity recorded from 0.4 onward.
 
 ## Privacy
 
