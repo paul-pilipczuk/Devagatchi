@@ -216,7 +216,12 @@ fn v2_stats_credit_recorded_commits_once_and_preserve_care() {
     s.ok(&["mode", "traditional"]);
     assert_eq!(s.ok(&["stats"]), stats);
     s.commit("work", &"x\n".repeat(26));
-    s.ok(&["reconcile"]);
+    let before = fs::read(s.global()).unwrap();
+    let denied = s.cli(&["reconcile"]);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("skips pending food and XP"));
+    assert_eq!(before, fs::read(s.global()).unwrap());
+    s.ok(&["reconcile", "--yes"]);
     assert!(s.ok(&["sync"]).contains("0 new commit(s)"));
     assert_eq!(s.ok(&["stats"]), stats);
     assert_eq!(
@@ -907,4 +912,28 @@ esac
     );
     assert_eq!(fs::read(payload).unwrap(), fs::read(s.managed()).unwrap());
     assert_eq!(pet_before, fs::read(s.global()).unwrap());
+}
+
+#[test]
+fn sync_without_hooks_credits_commits_and_reports_branch_divergence() {
+    let s = Sandbox::new();
+    s.setup();
+    s.commit("base", "baseline\n");
+    let baseline = s.git(&["rev-parse", "HEAD"]);
+    s.ok(&["init", "Mochi"]);
+    fs::write(s.0.join("repo/agent.txt"), "work\n").unwrap();
+    assert!(s.ok(&["sync"]).contains("0 new commit(s)"));
+    s.git(&["add", "agent.txt"]);
+    s.git(&["commit", "-qm", "Agent work"]);
+    assert!(s.ok(&["sync"]).contains("1 new commit(s), +1 / -0 lines"));
+    assert!(s.ok(&["stats"]).contains("Lifetime XP: 13"));
+
+    let before = fs::read(s.global()).unwrap();
+    s.git(&["switch", "-qc", "other-work", baseline.trim()]);
+    s.commit("other.txt", "more work\n");
+    let out = s.cli(&["sync"]);
+    assert!(!out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("0 new commit(s)"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Sync skipped this checkout"));
+    assert_eq!(before, fs::read(s.global()).unwrap());
 }

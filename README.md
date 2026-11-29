@@ -29,7 +29,7 @@ devagatchi update
 devagatchi uninstall
 ```
 
-`update` checks for a stable GitHub Release and verifies the download before replacing the managed executable. It keeps saved pets and offers hook setup or repair only when needed in the current connected repo. Hooks and pet commands work offline.
+`update` checks for a stable GitHub Release and verifies the download before replacing the managed executable. It keeps saved pets and offers hook setup or repair only when needed in the current connected repo. Hooks and pet commands work offline. Use `devagatchi sync` after updating to catch up on committed work. `reconcile` is only for intentionally skipping pending rewards after a branch switch or rewrite.
 
 `uninstall` removes the installed executable and recognized Devagatchi hooks from known checkouts. It keeps pet saves by default, including when run in a script. Choose to delete pets at the prompt or use `devagatchi uninstall --purge` for a script. Reinstalling reuses retained saves. Custom hooks and hook managers stay in place. Run `devagatchi hooks uninstall` in an older repo-only checkout if it predates the checkout registry and was outside the current repo during uninstall.
 
@@ -146,7 +146,7 @@ Pets start at level 1. Level 2 takes 30 XP, and each following level costs 11.5%
 | `devagatchi pet dog --repo` | Choose cat, dog, bird, or lizard |
 | `devagatchi color green --global` | Choose cyan, green, yellow, blue, magenta, red, white, or off |
 | `devagatchi exclude generated --global` | Add a prefix exclusion for future work |
-| `devagatchi reconcile` | Baseline this checkout's current history without rewarding pending work |
+| `devagatchi reconcile [--yes]` | Recovery only. Advance the checkpoint and skip pending food and XP. |
 | `devagatchi hooks install` | Install commit, merge, and rewrite hooks |
 | `devagatchi hooks install --push` | Also display status **before** pushes; no extra push reward |
 | `devagatchi hooks status` | Inspect the effective hooks directory |

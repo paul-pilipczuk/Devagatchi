@@ -266,6 +266,13 @@ fn sync_selected(scope: Scope, catch_up: bool) -> Result<(), String> {
             } else {
                 activity::sync(&mut pet, only, &mut cache)
             };
+            let checkpoint_changed = pet.repos.iter().map(|r| &r.head).ne(before_heads.iter());
+            if report.commits > 0 || checkpoint_changed {
+                pet.save(&path)?;
+            }
+            if report.commits == 0 && !report.errors.is_empty() {
+                return Err(report.errors.join("\n"));
+            }
             let time = now();
             let after = pet.view(time);
             let earned = if report.commits > 0 {
@@ -276,9 +283,6 @@ fn sync_selected(scope: Scope, catch_up: bool) -> Result<(), String> {
                 0
             };
             let xp = pet.lifetime.xp - before_xp;
-            if report.commits > 0 || pet.repos.iter().map(|r| &r.head).ne(before_heads.iter()) {
-                pet.save(&path)?;
-            }
             println!("{label}: {} new commit(s), +{} / -{} lines, +{earned} food earned, +{xp} XP. Excess food is not banked.",report.commits,report.added,report.deleted);
             if report.pending {
                 println!("More history remains; run sync --catch-up again.");
@@ -385,21 +389,37 @@ fn run() -> Result<(), String> {
         "sync" if args.len() == 1 || (args.len() == 2 && args[1] == "--catch-up") => {
             sync_selected(scope, args.len() == 2)
         }
-        "reconcile" if args.len() == 1 => {
+        "reconcile" if args.len() == 1 || (args.len() == 2 && args[1] == "--yes") => {
             let root = git::root(".")?;
+            let pets = paths_at(scope, false, Some(&root))?;
+            if args.len() == 1 {
+                if !lifecycle::interactive() {
+                    return Err("Reconcile skips pending food and XP. Use sync to count commits. Pass --yes only if you intend to skip the pending commits.".into());
+                }
+                println!("Reconcile marks this checkout's current history as handled. Pending commits will earn no food or XP. Use sync for normal catch-up.");
+                if !lifecycle::confirm("Skip pending commits for the selected pets? [y/N]", false)?
+                {
+                    println!("Reconcile cancelled.");
+                    return Ok(());
+                }
+            }
             let head = git::head(&root)?;
-            for (label, path) in paths_at(scope, false, Some(&root))? {
+            for (label, path) in pets {
                 let _guard = Guard::acquire(&path)?;
                 let mut pet = Pet::load(&path)?;
-                for repo in &mut pet.repos {
-                    if repo.root == root {
-                        repo.baseline = head.clone();
-                        repo.head = head.clone();
-                        repo.since = now();
-                    }
+                let Some(repo) = pet.repos.iter_mut().find(|repo| repo.root == root) else {
+                    println!("{label}: this checkout is not connected. Run devagatchi setup to connect it.");
+                    continue;
+                };
+                if repo.head == head {
+                    println!("{label}: this checkout is already at its saved checkpoint.");
+                    continue;
                 }
+                repo.baseline = head.clone();
+                repo.head = head.clone();
+                repo.since = now();
                 pet.save(&path)?;
-                println!("{label}: current checkout history baselined; no food awarded.");
+                println!("{label}: checkpoint moved to the current checkout. Pending food and XP were skipped.");
             }
             Ok(())
         }
