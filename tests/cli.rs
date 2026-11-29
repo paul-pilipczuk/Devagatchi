@@ -17,10 +17,14 @@ impl Sandbox {
         Self(root)
     }
     fn command(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_devagatchi"));
+        self.command_at(std::path::Path::new(env!("CARGO_BIN_EXE_devagatchi")), args)
+    }
+    fn command_at(&self, executable: &std::path::Path, args: &[&str]) -> Command {
+        let mut c = Command::new(executable);
         c.args(args)
             .current_dir(self.0.join("repo"))
             .env("XDG_DATA_HOME", self.0.join("data"))
+            .env("DEVAGATCHI_BIN_DIR", self.0.join("managed bin"))
             .env("NO_COLOR", "1");
         c
     }
@@ -67,6 +71,12 @@ impl Sandbox {
     }
     fn global(&self) -> PathBuf {
         self.0.join("data/devagatchi/pet.txt")
+    }
+    fn managed(&self) -> PathBuf {
+        self.0.join("managed bin/devagatchi")
+    }
+    fn installed(&self, args: &[&str]) -> Command {
+        self.command_at(&self.managed(), args)
     }
 }
 impl Drop for Sandbox {
@@ -634,4 +644,267 @@ fn custom_hook_directory_is_preserved_even_for_owned_scripts() {
     let before = fs::read(&path).unwrap();
     assert!(!s.cli(&["hooks", "uninstall"]).status.success());
     assert_eq!(before, fs::read(path).unwrap());
+}
+
+#[test]
+fn setup_reuses_pets_and_repairs_owned_hooks_after_install() {
+    let s = Sandbox::new();
+    s.setup();
+    assert!(s
+        .ok(&["setup", "Mochi", "--no-hooks"])
+        .contains("Adopted Mochi"));
+    let hook = s.0.join("repo/.git/hooks/post-commit");
+    assert!(!hook.exists());
+    let before = fs::read(s.global()).unwrap();
+    assert!(s
+        .ok(&["setup", "Replacement"])
+        .contains("Using existing pet Mochi"));
+    assert_eq!(before, fs::read(s.global()).unwrap());
+    assert!(!hook.exists());
+    s.ok(&["hooks", "install", "--push"]);
+    let first = fs::read_to_string(&hook).unwrap();
+    s.ok(&["install"]);
+    assert!(s.managed().is_file());
+    let out = s.installed(&["setup", "--hooks"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let replaced = fs::read_to_string(&hook).unwrap();
+    assert_ne!(first, replaced);
+    let exe = s.managed().canonicalize().unwrap();
+    assert!(replaced.contains(exe.to_str().unwrap()));
+    assert!(fs::read_to_string(s.0.join("repo/.git/hooks/pre-push"))
+        .unwrap()
+        .contains(exe.to_str().unwrap()));
+    assert_eq!(before, fs::read(s.global()).unwrap());
+    let custom = s.0.join("repo/.git/hooks/post-merge");
+    fs::write(&custom, "#!/bin/sh\necho other\n").unwrap();
+    let out = s.installed(&["setup", "--hooks"]).output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Existing hooks stay in place"));
+    assert_eq!(
+        fs::read_to_string(custom).unwrap(),
+        "#!/bin/sh\necho other\n"
+    );
+}
+
+#[test]
+fn uninstall_keeps_pets_and_custom_hooks_then_reinstall_reuses_saves() {
+    let s = Sandbox::new();
+    s.setup();
+    s.ok(&["install"]);
+    for args in [
+        ["setup", "Mochi", "--global", "--hooks"],
+        ["setup", "Scout", "--repo", "--hooks"],
+    ] {
+        assert!(s.installed(&args).status().unwrap().success());
+    }
+    let local = s.0.join("repo/.devagatchi.local");
+    let global_before = fs::read(s.global()).unwrap();
+    let local_before = fs::read(&local).unwrap();
+    let hooks = s.0.join("repo/.git/hooks");
+    let edited = hooks.join("post-merge");
+    let mut contents = fs::read_to_string(&edited).unwrap();
+    contents.push_str("# Local customization\n");
+    fs::write(&edited, &contents).unwrap();
+
+    let out = s
+        .installed(&["uninstall"])
+        .current_dir(&s.0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Saved pets were kept"));
+    assert!(!s.managed().exists());
+    assert!(!hooks.join("post-commit").exists());
+    assert!(!hooks.join("post-rewrite").exists());
+    assert_eq!(contents, fs::read_to_string(edited).unwrap());
+    assert_eq!(global_before, fs::read(s.global()).unwrap());
+    assert_eq!(local_before, fs::read(local).unwrap());
+
+    s.ok(&["install"]);
+    let out = s.installed(&["stats", "--both"]).output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Mochi") && text.contains("Scout"));
+}
+
+#[test]
+fn uninstall_purge_finds_repo_only_pets_without_hooks() {
+    let s = Sandbox::new();
+    s.setup();
+    s.ok(&["install"]);
+    assert!(s
+        .installed(&["setup", "Scout", "--repo", "--no-hooks"])
+        .status()
+        .unwrap()
+        .success());
+    let local = s.0.join("repo/.devagatchi.local");
+    let out = s
+        .installed(&["uninstall", "--purge"])
+        .current_dir(&s.0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains(".devagatchi.local"));
+    assert!(!local.exists());
+    assert!(!s.managed().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_prompt_defaults_to_keep_and_can_cancel_purge() {
+    let s = Sandbox::new();
+    s.setup();
+    s.ok(&["install"]);
+    let data = s.0.join("data");
+    assert!(s
+        .installed(&["setup", "Mochi", "--hooks"])
+        .status()
+        .unwrap()
+        .success());
+    let prior = fs::read(s.global()).unwrap();
+    let script = r#"
+import errno, os, pty, select, subprocess, sys, time
+
+def run(responses):
+    master, slave = pty.openpty()
+    process = subprocess.Popen([sys.argv[1], "uninstall"], stdin=slave, stdout=slave, stderr=slave)
+    os.close(slave)
+    try:
+        output = b""
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                break
+            if not chunk:
+                break
+            output += chunk
+            while responses and responses[0][0] in output:
+                _, answer = responses.pop(0)
+                os.write(master, answer)
+        assert not responses, output
+        assert process.wait(timeout=2) == 0, output
+        return output
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(master)
+
+assert b"Uninstall cancelled." in run([(b"Keep saved pets? [Y/n]", b"n\n"), (b"Delete these saved pets? [y/N]", b"\n")])
+assert os.path.isfile(sys.argv[1])
+assert b"Saved pets were kept" in run([(b"Keep saved pets? [Y/n]", b"\n")])
+assert not os.path.exists(sys.argv[1])
+"#;
+    let out = Command::new("python3")
+        .args(["-c", script])
+        .arg(s.managed())
+        .current_dir(s.0.join("repo"))
+        .env("XDG_DATA_HOME", data)
+        .env("DEVAGATCHI_BIN_DIR", s.0.join("managed bin"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(prior, fs::read(s.global()).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn update_validates_a_version_pinned_release_before_replacing_binary() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = Sandbox::new();
+    s.setup();
+    s.ok(&["install"]);
+    s.ok(&["setup", "Mochi", "--no-hooks"]);
+    let pet_before = fs::read(s.global()).unwrap();
+    let binary_before = fs::read(s.managed()).unwrap();
+    let fixtures = s.0.join("fixtures");
+    fs::create_dir(&fixtures).unwrap();
+    let asset = format!(
+        "devagatchi-{}-{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    let payload = fixtures.join(&asset);
+    fs::write(&payload, "#!/bin/sh\nprintf 'devagatchi 99.0.0\\n'\n").unwrap();
+    let version = fixtures.join("version.txt");
+    fs::write(&version, format!("v{}\n", env!("CARGO_PKG_VERSION"))).unwrap();
+    let hash = fixtures.join(format!("{asset}.sha256"));
+    fs::write(&hash, "0".repeat(64)).unwrap();
+    let shim = fixtures.join("curl");
+    fs::write(
+        &shim,
+        r#"#!/bin/sh
+set -eu
+while [ "$1" != --output ]; do shift; done
+output=$2
+url=$3
+printf '%s\n' "$url" >> "$DEVAGATCHI_DOWNLOADS"
+case "$url" in
+  */releases/latest/download/version.txt|*/releases/download/v99.0.0/*)
+    cp "$DEVAGATCHI_RELEASE_FIXTURES/${url##*/}" "$output" ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let downloads = s.0.join("urls");
+    let run = || {
+        s.installed(&["update"])
+            .env(
+                "PATH",
+                format!("{}:{}", fixtures.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("DEVAGATCHI_RELEASE_FIXTURES", &fixtures)
+            .env("DEVAGATCHI_DOWNLOADS", &downloads)
+            .output()
+            .unwrap()
+    };
+    assert!(run().status.success());
+    assert_eq!(fs::read_to_string(&downloads).unwrap().lines().count(), 1);
+    fs::write(version, "v99.0.0\n").unwrap();
+    let failure = run();
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("checksum did not match"));
+    assert_eq!(binary_before, fs::read(s.managed()).unwrap());
+    let checksum = if std::env::consts::OS == "macos" {
+        Command::new("shasum")
+            .args(["-a", "256"])
+            .arg(&payload)
+            .output()
+            .unwrap()
+    } else {
+        Command::new("sha256sum").arg(&payload).output().unwrap()
+    };
+    assert!(checksum.status.success());
+    fs::write(hash, checksum.stdout).unwrap();
+    let out = run();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(payload).unwrap(), fs::read(s.managed()).unwrap());
+    assert_eq!(pet_before, fs::read(s.global()).unwrap());
 }

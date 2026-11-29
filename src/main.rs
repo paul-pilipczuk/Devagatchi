@@ -7,9 +7,11 @@ use std::{
 mod activity;
 mod art;
 mod care;
+mod distribution;
 mod git;
 mod help;
 mod hooks;
+mod lifecycle;
 mod progress;
 mod state;
 use state::{Event, Guard, Pet};
@@ -181,24 +183,13 @@ fn initialize(args: &[String], scope: Scope) -> Result<(), String> {
             "Usage: devagatchi init NAME [PATH] [cozy|traditional] [--global|--repo]".into(),
         );
     }
-    let name = args[1].trim();
     let mode = args.get(3).map(String::as_str).unwrap_or("cozy");
-    if name.is_empty() || name.chars().any(char::is_control) || !state::valid_mode(mode) {
-        return Err("Use a nonempty name and cozy or traditional mode".into());
-    }
-    let repo = git::binding(args.get(2).map(String::as_str).unwrap_or("."))?;
-    let path = if scope == Scope::Repo {
-        git::exclude_local(&repo.root)?;
-        state::local_path(&repo.root)
-    } else {
-        state::global_path()?
-    };
-    let _guard = Guard::acquire(&path)?;
-    if path.exists() {
-        return Err("A pet already exists in that scope; it was kept".into());
-    }
-    let pet = Pet::new(name.into(), mode.into(), repo);
-    pet.save(&path)?;
+    let pet = adopt(
+        &args[1],
+        args.get(2).map(String::as_str).unwrap_or("."),
+        mode,
+        scope,
+    )?;
     status(
         if scope == Scope::Repo {
             "Repository"
@@ -210,16 +201,40 @@ fn initialize(args: &[String], scope: Scope) -> Result<(), String> {
     println!("\n{}", care::GUIDE);
     Ok(())
 }
+
+fn adopt(name: &str, checkout: &str, mode: &str, scope: Scope) -> Result<Pet, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) || !state::valid_mode(mode) {
+        return Err("Use a nonempty name and cozy or traditional mode".into());
+    }
+    let repo = git::binding(checkout)?;
+    let path = if scope == Scope::Repo {
+        git::exclude_local(&repo.root)?;
+        lifecycle::remember_repo(&repo.root)?;
+        state::local_path(&repo.root)
+    } else {
+        state::global_path()?
+    };
+    let _guard = Guard::acquire(&path)?;
+    if path.exists() {
+        return Err("A pet already exists in that scope; it was kept".into());
+    }
+    let pet = Pet::new(name.into(), mode.into(), repo);
+    pet.save(&path)?;
+    Ok(pet)
+}
 fn connect() -> Result<(), String> {
-    let binding = git::binding(".")?;
+    connect_at(&git::root(".")?)
+}
+fn connect_at(root: &str) -> Result<(), String> {
     let path = state::global_path()?;
     let _guard = Guard::acquire(&path)?;
     let mut pet = Pet::load(&path)?;
-    if pet.repos.iter().any(|r| r.root == binding.root) {
+    if pet.repos.iter().any(|r| r.root == root) {
         println!("Repository is already connected.");
         return Ok(());
     }
-    pet.repos.push(binding);
+    pet.repos.push(git::binding(root)?);
     pet.save(&path)?;
     println!("Connected this repository to the global pet. Existing history is the baseline.");
     Ok(())
@@ -289,7 +304,7 @@ fn sync_selected(scope: Scope, catch_up: bool) -> Result<(), String> {
 fn run() -> Result<(), String> {
     let (args, scope) = parse(env::args().skip(1).collect())?;
     if args.len() == 1 && matches!(args[0].as_str(), "--version" | "-V") {
-        println!("devagatchi {}", env!("CARGO_PKG_VERSION"));
+        println!("devagatchi {}", distribution::VERSION);
         return Ok(());
     }
     if args.len() == 1 && matches!(args[0].as_str(), "--help" | "-h") {
@@ -311,6 +326,16 @@ fn run() -> Result<(), String> {
         };
     }
     match args[0].as_str() {
+        "setup" => lifecycle::setup(&args[1..], scope),
+        "install" if args.len() == 1 && scope == Scope::Auto => lifecycle::install(),
+        "update" if args.len() == 1 && scope == Scope::Auto => lifecycle::update(),
+        "__after-update" if args.len() == 1 && scope == Scope::Auto => lifecycle::after_update(),
+        "uninstall"
+            if scope == Scope::Auto
+                && (args.len() == 1 || (args.len() == 2 && args[1] == "--purge")) =>
+        {
+            lifecycle::uninstall(args.len() == 2)
+        }
         "init" => initialize(&args, scope),
         "connect" if args.len() == 1 && matches!(scope, Scope::Auto | Scope::Global) => connect(),
         "hooks" if (2..=3).contains(&args.len()) && scope == Scope::Auto => {

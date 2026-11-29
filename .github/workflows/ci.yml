@@ -37,5 +37,15 @@ jobs:
         run: cargo +${{ matrix.toolchain }} clippy --offline --all-targets -- -D warnings
       - name: Release build
         run: cargo +${{ matrix.toolchain }} build --release --offline
+      - name: Check release packaging and Cargo uninstall
+        if: matrix.toolchain == 'stable'
+        run: |
+          sh scripts/package-release.sh target/release/devagatchi "$RUNNER_TEMP/devagatchi-dist"
+          test "$(cat "$RUNNER_TEMP/devagatchi-dist/version.txt")" = "v$(target/release/devagatchi --version | cut -d ' ' -f 2)"
+          cargo +stable install --path . --root "$RUNNER_TEMP/devagatchi-cargo" --locked --offline
+          cd "$RUNNER_TEMP"
+          XDG_DATA_HOME="$RUNNER_TEMP/devagatchi-data" DEVAGATCHI_BIN_DIR="$RUNNER_TEMP/devagatchi-managed" \
+            "$RUNNER_TEMP/devagatchi-cargo/bin/devagatchi" uninstall
+          test ! -e "$RUNNER_TEMP/devagatchi-cargo/bin/devagatchi"
       - name: Secret pattern scan
         run: python3 scripts/check_secrets.py

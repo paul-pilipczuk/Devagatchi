@@ -7,21 +7,56 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-const MARKER: &str = "# Devagatchi managed hook v1";
+const HEADER: &str =
+    "#!/bin/sh\n# Devagatchi managed hook v1\n# Pet errors must never reject Git operations.\n";
 const NAMES: [&str; 4] = ["post-commit", "post-merge", "post-rewrite", "pre-push"];
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
-fn script(name: &str) -> Result<String, String> {
-    let exe = env::current_exe().map_err(|e| e.to_string())?;
-    let exe = exe.to_str().ok_or("Executable path must be UTF-8")?;
+fn suffix(name: &str) -> String {
     let action = match name {
         "post-commit" | "post-merge" => "commit",
         "post-rewrite" => "rewrite",
         "pre-push" => "push",
-        _ => return Err("Unknown hook".into()),
+        _ => unreachable!("unknown managed hook"),
     };
-    Ok(format!("#!/bin/sh\n{MARKER}\n# Pet errors must never reject Git operations.\n{} hook {action} \"$@\" || :\n",quote(exe)))
+    format!(" hook {action} \"$@\" || :\n")
+}
+fn script(name: &str) -> Result<String, String> {
+    let exe = env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| e.to_string())?;
+    let exe = exe.to_str().ok_or("Executable path must be UTF-8")?;
+    Ok(format!("{HEADER}{}{}", quote(exe), suffix(name)))
+}
+
+fn owned(name: &str, contents: &str) -> bool {
+    let Some(quoted) = contents
+        .strip_prefix(HEADER)
+        .and_then(|s| s.strip_suffix(&suffix(name)))
+    else {
+        return false;
+    };
+    let Some(inner) = quoted.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else {
+        return false;
+    };
+    let path = inner.replace("'\\''", "'");
+    let executable = Path::new(&path);
+    executable.is_absolute()
+        && executable
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                matches!(
+                    name,
+                    "devagatchi"
+                        | "devagatchi-macos-aarch64"
+                        | "devagatchi-macos-x86_64"
+                        | "devagatchi-linux-aarch64"
+                        | "devagatchi-linux-x86_64"
+                )
+            })
+        && quote(&path) == quoted
 }
 fn directory(root: &str) -> Result<PathBuf, String> {
     // Resolve Git's effective hook location, including configured hooksPath.
@@ -38,33 +73,50 @@ fn ordinary(path: &Path) -> Result<(), String> {
 }
 pub fn install(push: bool) -> Result<(), String> {
     let root = git::root(".")?;
-    let dir = directory(&root)?;
+    install_at(&root, push)
+}
+pub fn install_at(root: &str, push: bool) -> Result<(), String> {
+    let dir = directory(root)?;
     ordinary(&dir)?;
     // Custom/shared hook managers may serve other repos. Supply manual integration instead.
-    if git::run(&root, &["config", "--get", "core.hooksPath"]).is_ok() {
+    if git::run(root, &["config", "--get", "core.hooksPath"]).is_ok() {
         return Err("Custom core.hooksPath detected; no hooks changed. Add `devagatchi hook commit` to your manager's post-commit/post-merge hook and `devagatchi hook rewrite \"$@\"` to post-rewrite. See help hooks.".into());
     }
-    let names: Vec<_> = NAMES
-        .into_iter()
-        .filter(|s| push || *s != "pre-push")
-        .collect();
-    for name in &names {
+    let mut changes = vec![];
+    for name in NAMES {
         let path = dir.join(name);
+        if name == "pre-push" && !push {
+            // Repair an existing opt-in hook when the executable moved.
+            if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+                || !fs::read_to_string(&path).is_ok_and(|s| owned(name, &s))
+            {
+                continue;
+            }
+        }
         ordinary(&path)?;
-        if path.exists() && fs::read_to_string(&path).map_err(|e| e.to_string())? != script(name)? {
-            return Err(format!("Existing {name} hook preserved; install nothing. See help hooks for manual integration."));
+        let expected = script(name)?;
+        if let Ok(metadata) = fs::symlink_metadata(&path) {
+            if !metadata.is_file() {
+                return Err(format!(
+                    "Existing {name} hook preserved. See help hooks for manual integration."
+                ));
+            }
+            let contents = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            if contents != expected && !owned(name, &contents) {
+                return Err(format!(
+                    "Existing {name} hook preserved. See help hooks for manual integration."
+                ));
+            }
+            if contents == expected && executable(&path) {
+                continue;
+            }
         }
+        changes.push((path, expected));
     }
+    crate::lifecycle::remember_repo(root)?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    for name in names {
-        let path = dir.join(name);
-        fs::write(&path, script(name)?).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
-                .map_err(|e| e.to_string())?;
-        }
+    for (path, expected) in changes {
+        crate::state::atomic_write(&path, expected.as_bytes(), 0o755)?;
     }
     println!(
         "Installed local commit, merge, and rewrite hooks{}.",
@@ -74,17 +126,21 @@ pub fn install(push: bool) -> Result<(), String> {
 }
 pub fn uninstall() -> Result<(), String> {
     let root = git::root(".")?;
-    if git::run(&root, &["config", "--get", "core.hooksPath"]).is_ok() {
+    uninstall_at(&root)
+}
+pub fn uninstall_at(root: &str) -> Result<(), String> {
+    if git::run(root, &["config", "--get", "core.hooksPath"]).is_ok() {
         return Err("Custom core.hooksPath detected; shared hooks were left untouched. Remove the Devagatchi call through your hook manager.".into());
     }
-    let dir = directory(&root)?;
+    let dir = directory(root)?;
     ordinary(&dir)?;
     for name in NAMES {
         let path = dir.join(name);
-        ordinary(&path)?;
-        if path.exists() {
-            let contents = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            if contents == script(name)? {
+        if fs::symlink_metadata(&path).is_ok() {
+            let expected = script(name)?;
+            let owned = fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+                && fs::read_to_string(&path).is_ok_and(|s| s == expected || owned(name, &s));
+            if owned {
                 fs::remove_file(path).map_err(|e| e.to_string())?;
                 println!("Removed {name}");
             } else {
@@ -94,18 +150,82 @@ pub fn uninstall() -> Result<(), String> {
     }
     Ok(())
 }
+fn executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o100 != 0)
+    }
+    #[cfg(not(unix))]
+    path.is_file()
+}
+
+pub enum SetupState {
+    Ready,
+    Missing,
+    Repair,
+    Custom,
+}
+
+pub fn setup_state(root: &str) -> Result<SetupState, String> {
+    let dir = directory(root)?;
+    if git::run(root, &["config", "--get", "core.hooksPath"]).is_ok()
+        || fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir())
+    {
+        return Ok(SetupState::Custom);
+    }
+    let mut missing = false;
+    let mut repair = false;
+    for name in NAMES {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing |= name != "pre-push";
+            }
+            Err(e) => return Err(e.to_string()),
+            Ok(meta) => {
+                let contents = if meta.is_file() {
+                    fs::read_to_string(&path).ok()
+                } else {
+                    None
+                };
+                let expected = script(name)?;
+                match contents {
+                    Some(contents) if contents == expected || owned(name, &contents) => {
+                        repair |= contents != expected || !executable(&path);
+                    }
+                    _ if name != "pre-push" => return Ok(SetupState::Custom),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(if repair {
+        SetupState::Repair
+    } else if missing {
+        SetupState::Missing
+    } else {
+        SetupState::Ready
+    })
+}
 pub fn status() -> Result<(), String> {
     let root = git::root(".")?;
     let dir = directory(&root)?;
     println!("Hooks directory: {}", dir.display());
     for name in NAMES {
         let path = dir.join(name);
-        let contents = fs::read_to_string(&path).unwrap_or_default();
+        let contents = if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            fs::read_to_string(&path).unwrap_or_default()
+        } else {
+            String::new()
+        };
         println!(
             "{name}: {}",
-            if contents == script(name)? {
+            if contents == script(name)? && executable(&path) {
                 "installed"
-            } else if path.exists() {
+            } else if owned(name, &contents) {
+                "repair available (run devagatchi setup)"
+            } else if fs::symlink_metadata(&path).is_ok() {
                 "existing/custom"
             } else {
                 "not installed"

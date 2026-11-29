@@ -146,11 +146,34 @@ pub fn global_path() -> Result<PathBuf, String> {
 pub fn local_path(root: &str) -> PathBuf {
     Path::new(root).join(".devagatchi.local")
 }
-fn reject_symlink(path: &Path) -> Result<(), String> {
+pub fn reject_symlink(path: &Path) -> Result<(), String> {
     if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(format!("Refusing symlink: {}", path.display()));
     }
     Ok(())
+}
+
+pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
+    reject_symlink(path)?;
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(format!(".tmp.{}", std::process::id()));
+    let temp = PathBuf::from(temp);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+    }
+    let mut file = options.open(&temp).map_err(|e| e.to_string())?;
+    let result = file
+        .write_all(data)
+        .and_then(|_| file.sync_all())
+        .and_then(|_| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result.map_err(|e| e.to_string())
 }
 // OS-owned advisory locks release even if the hook times out or the process crashes.
 // Do not delete lock files: replacing the inode would break concurrent locking.
@@ -516,20 +539,7 @@ impl Pet {
                     .map_err(|e| e.to_string())?;
             }
         }
-        let temp = PathBuf::from(format!("{}.tmp", path.display()));
-        reject_symlink(&temp)?;
-        let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp).map_err(|e| e.to_string())?;
-        file.write_all(data.as_bytes())
-            .and_then(|_| file.sync_all())
-            .map_err(|e| e.to_string())?;
-        fs::rename(temp, path).map_err(|e| e.to_string())
+        atomic_write(path, data.as_bytes(), 0o600)
     }
 }
 
