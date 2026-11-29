@@ -39,7 +39,7 @@ pub fn remember_repo(root: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn interactive() -> bool {
+pub fn interactive() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal()
 }
 
@@ -56,7 +56,7 @@ fn read_prompt(label: &str) -> Result<String, String> {
     Ok(line.trim().into())
 }
 
-fn confirm(label: &str, default: bool) -> Result<bool, String> {
+pub fn confirm(label: &str, default: bool) -> Result<bool, String> {
     loop {
         match read_prompt(label)?.to_ascii_lowercase().as_str() {
             "" => return Ok(default),
@@ -175,10 +175,14 @@ pub fn install() -> Result<(), String> {
     );
     if interactive()
         && git::root(".").is_ok()
-        && confirm("Set up this Git checkout now? [Y/n]", true)?
+        && confirm(
+            "Set up this checkout and enable automatic feeding? [Y/n]",
+            true,
+        )?
     {
         let status = Command::new(&bin)
             .arg("setup")
+            .arg("--hooks")
             .status()
             .map_err(|e| e.to_string())?;
         if !status.success() {
@@ -188,7 +192,7 @@ pub fn install() -> Result<(), String> {
             ));
         }
     } else {
-        println!("Run devagatchi setup in a Git checkout to enable automatic feeding.");
+        println!("Next step: run devagatchi setup --hooks in each Git checkout you want to use.");
     }
     Ok(())
 }

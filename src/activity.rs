@@ -148,7 +148,7 @@ fn pending_history(
 ) -> Result<String, String> {
     if !previous.is_empty() {
         git::run(root, &["merge-base", "--is-ancestor", previous, head])
-            .map_err(|_| "History changed or was rewritten. No automatic reward: use `devagatchi reconcile` in that checkout to baseline current history without feeding.".to_string())?;
+            .map_err(|_| "The current branch does not follow the saved Git checkpoint. A branch switch or rewrite can cause this. Sync skipped this checkout. Use `devagatchi reconcile` only if you want to accept the current history and skip its pending food and XP.".to_string())?;
     }
     let exclusion = format!("^{previous}");
     let limit = format!("--max-count={}", BATCH + 1);
