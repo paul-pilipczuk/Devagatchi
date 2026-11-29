@@ -33,17 +33,10 @@ struct Batch {
     errors: Vec<String>,
 }
 
-pub fn sync(pet: &mut Pet, only_root: Option<&str>, cache: &mut Cache) -> Report {
-    sync_repositories(pet, only_root, cache, false)
-}
-
-pub fn catch_up(pet: &mut Pet, only_root: Option<&str>, cache: &mut Cache) -> Report {
-    sync_repositories(pet, only_root, cache, true)
-}
-
-fn sync_repositories(
+pub fn sync(
     pet: &mut Pet,
     only_root: Option<&str>,
+    checkout_root: Option<&str>,
     cache: &mut Cache,
     catch_up: bool,
 ) -> Report {
@@ -52,7 +45,8 @@ fn sync_repositories(
         if only_root.is_some_and(|r| r != pet.repos[index].root) {
             continue;
         }
-        match prepare(pet, index, cache, catch_up) {
+        let root = checkout_root.unwrap_or(&pet.repos[index].root);
+        match prepare(pet, index, root, cache, catch_up) {
             Ok(batch) => {
                 for event in batch.events {
                     report.commits += 1;
@@ -82,15 +76,22 @@ fn sync_repositories(
     report
 }
 
-fn prepare(pet: &Pet, index: usize, cache: &mut Cache, catch_up: bool) -> Result<Batch, String> {
+fn prepare(
+    pet: &Pet,
+    index: usize,
+    root: &str,
+    cache: &mut Cache,
+    catch_up: bool,
+) -> Result<Batch, String> {
     let repo = &pet.repos[index];
-    let tips = match cache.tips.get(&repo.root) {
+    let tips = match cache.tips.get(root) {
         Some(tips) => tips,
         None => {
-            let tips = git::branch_tips(&repo.root)?;
-            cache.tips.entry(repo.root.clone()).or_insert(tips)
+            let tips = git::branch_tips(root)?;
+            cache.tips.entry(root.to_owned()).or_insert(tips)
         }
     };
+    let linked = root != repo.root;
     let legacy = repo.branches.is_none();
     let in_hook = std::env::var_os("DEVAGATCHI_HOOK").is_some();
     let mut checkpoints = repo.branches.clone().unwrap_or_default();
@@ -104,11 +105,11 @@ fn prepare(pet: &Pet, index: usize, cache: &mut Cache, catch_up: bool) -> Result
     // An old save does not identify the branch of its last checkpoint. During
     // post-commit, allow post-rewrite to record an amend before a divergent
     // legacy checkout is discovered. Manual sync can migrate either history.
-    if legacy && !repo.head.is_empty() && in_hook {
+    if legacy && !repo.head.is_empty() && in_hook && !linked {
         if let Some(head) = tips.current.as_ref().and_then(|name| tips.refs.get(name)) {
             if head != &repo.head
                 && tips.parent.as_deref() != Some(repo.head.as_str())
-                && !is_ancestor(&repo.root, &repo.head, head)
+                && !is_ancestor(root, &repo.head, head)
             {
                 return Err("Run devagatchi sync once to start tracking local branches.".into());
             }
@@ -119,6 +120,9 @@ fn prepare(pet: &Pet, index: usize, cache: &mut Cache, catch_up: bool) -> Result
     let mut included = BTreeSet::new();
     let mut changes = Vec::new();
     for (name, head) in &tips.refs {
+        if linked && name == git::DETACHED_HEAD {
+            continue;
+        }
         let previous = checkpoints.get(name);
         if previous == Some(head) {
             continue;
@@ -127,13 +131,12 @@ fn prepare(pet: &Pet, index: usize, cache: &mut Cache, catch_up: bool) -> Result
             && previous.map(String::as_str) == tips.parent.as_deref()
             && tips.parent.is_some();
         if let Some(previous) = previous {
-            if !follows_current_parent && !is_ancestor(&repo.root, previous, head) {
+            if !follows_current_parent && !is_ancestor(root, previous, head) {
                 let display = name.strip_prefix("refs/heads/").unwrap_or(name);
                 errors.push(format!("Skipped branch {display}: it no longer follows its saved checkpoint. Use devagatchi reconcile on that branch only if you intend to skip pending food and XP."));
                 continue;
             }
         } else if in_hook
-            && !legacy
             && tips.current.as_ref() == Some(name)
             && !known.contains(head.as_str())
             && (!known.is_empty() || !pet.seen.is_empty())
@@ -141,14 +144,12 @@ fn prepare(pet: &Pet, index: usize, cache: &mut Cache, catch_up: bool) -> Result
             // A first amend on a newly created branch can run post-commit
             // before post-rewrite has a chance to record the new identity.
             let prior_ref = format!("{name}@{{1}}");
-            if let Ok(previous) = git::run(
-                &repo.root,
-                &["rev-parse", "--verify", "--quiet", &prior_ref],
-            ) {
+            if let Ok(previous) = git::run(root, &["rev-parse", "--verify", "--quiet", &prior_ref])
+            {
                 if (known.contains(previous.as_str())
                     || pet.seen.contains(&format!("{}:{previous}", repo.common)))
                     && tips.parent.as_deref() != Some(previous.as_str())
-                    && !is_ancestor(&repo.root, &previous, head)
+                    && !is_ancestor(root, &previous, head)
                 {
                     continue;
                 }
@@ -171,7 +172,7 @@ fn prepare(pet: &Pet, index: usize, cache: &mut Cache, catch_up: bool) -> Result
         let listing = if direct && !legacy {
             format!("0 {}\n", current.unwrap())
         } else {
-            pending_history(&repo.root, &included, &known, catch_up || legacy)?
+            pending_history(root, &included, &known, catch_up || legacy)?
         };
         for row in listing.lines() {
             let (timestamp, id) = row.split_once(' ').ok_or("Invalid Git history record")?;
@@ -213,7 +214,7 @@ fn prepare(pet: &Pet, index: usize, cache: &mut Cache, catch_up: bool) -> Result
         .map(|(id, _, cache_key)| (id.as_str(), cache_key.clone()))
         .unzip();
     cache.stats.extend(missing_keys.into_iter().zip(git::stats(
-        &repo.root,
+        root,
         &missing_ids,
         &pet.excludes,
     )?));

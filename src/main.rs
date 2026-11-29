@@ -269,11 +269,7 @@ fn sync_selected(scope: Scope, catch_up: bool) -> Result<(), String> {
             };
             let before_xp = pet.lifetime.xp;
             let before_events = pet.events.len();
-            let report = if catch_up {
-                activity::catch_up(&mut pet, selected.as_deref(), &mut cache)
-            } else {
-                activity::sync(&mut pet, selected.as_deref(), &mut cache)
-            };
+            let report = activity::sync(&mut pet, selected.as_deref(), only, &mut cache, catch_up);
             if report.commits > 0 || report.checkpoint_changed {
                 pet.save(&path)?;
             }

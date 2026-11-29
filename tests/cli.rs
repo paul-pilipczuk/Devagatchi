@@ -42,9 +42,12 @@ impl Sandbox {
         String::from_utf8(o.stdout).unwrap()
     }
     fn git(&self, args: &[&str]) -> String {
+        self.git_at(&self.0.join("repo"), args)
+    }
+    fn git_at(&self, root: &std::path::Path, args: &[&str]) -> String {
         let o = Command::new("git")
             .arg("-C")
-            .arg(self.0.join("repo"))
+            .arg(root)
             .args(args)
             .env("XDG_DATA_HOME", self.0.join("data"))
             .env("GIT_AUTHOR_NAME", "Test")
@@ -540,6 +543,25 @@ fn worktrees_share_global_duplicate_protection_but_keep_local_pets() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("Global: 1 new commit(s)"));
     assert!(s.ok(&["stats", "--global"]).contains("Commits spotted: 2"));
 }
+#[test]
+fn first_amend_in_linked_worktree_does_not_reward_existing_work_twice() {
+    let s = Sandbox::new();
+    s.setup();
+    s.commit("baseline", "b\n");
+    s.ok(&["init", "G"]);
+    s.ok(&["hooks", "install"]);
+    s.commit("food", "x\n");
+    assert!(s.ok(&["stats"]).contains("Lifetime XP: 13"));
+    let worktree = s.0.join("agent");
+    s.git(&["worktree", "add", "-b", "agent", worktree.to_str().unwrap()]);
+    s.git_at(
+        &worktree,
+        &["commit", "--amend", "-qm", "Agent amended existing work"],
+    );
+    assert!(s.ok(&["sync"]).contains("0 new commit(s)"));
+    assert!(s.ok(&["stats"]).contains("Lifetime XP: 13"));
+}
+
 #[test]
 fn concurrent_feeding_preserves_state_and_locks_release_after_exit() {
     let s = Sandbox::new();
