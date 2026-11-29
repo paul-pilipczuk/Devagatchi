@@ -2,9 +2,38 @@
 
 An offline terminal companion for developers. Feed it with Git activity, give it a name and a color, and choose cozy or traditional care. No AI at runtime, accounts, telemetry, network features, or third-party Rust dependencies.
 
-## Install or update
+## Install and set up
 
-Requires macOS or Linux, Git, and **Rust 1.89+** with Cargo. Check `git --version` and `cargo --version`. If needed, install Rust using the [official instructions](https://www.rust-lang.org/tools/install). Downloading tools and cloning the project require internet; the pet runs offline.
+Devagatchi runs on macOS and Linux. Download the binary for your platform and its matching `.sha256` file from the [GitHub Releases page](https://github.com/paul-pilipczuk/Devagatchi/releases/latest). For example, on Apple Silicon:
+
+```sh
+shasum -a 256 -c devagatchi-macos-aarch64.sha256
+chmod +x devagatchi-macos-aarch64
+./devagatchi-macos-aarch64 install
+```
+
+Use `sha256sum -c` on Linux. Run the downloaded installer after the checksum check succeeds. The installer copies the executable to `~/.local/bin` or an absolute directory set in `DEVAGATCHI_BIN_DIR`. Keep that directory on your `PATH`. In a Git checkout, the installer offers to set up that repo.
+
+Run this in any repo you want to use:
+
+```sh
+devagatchi setup
+```
+
+Setup reuses your saved pet or asks for a name. It offers to enable automatic feeding in that repo or repair an older Devagatchi hook. Choose `--repo` to set up a pet specific to this checkout. In scripts, use `devagatchi setup Mochi --global --hooks` to opt in without a prompt, or pass `--no-hooks` to skip hook setup. Repositories with custom hooks can use `devagatchi sync` or the integration shown by `devagatchi help hooks`.
+
+## Update or uninstall
+
+```sh
+devagatchi update
+devagatchi uninstall
+```
+
+`update` checks for a stable GitHub Release and verifies the download before replacing the managed executable. It keeps saved pets and offers hook setup or repair only when needed in the current connected repo. Hooks and pet commands work offline.
+
+`uninstall` removes the installed executable and recognized Devagatchi hooks from known checkouts. It keeps pet saves by default, including when run in a script. Choose to delete pets at the prompt or use `devagatchi uninstall --purge` for a script. Reinstalling reuses retained saves. Custom hooks and hook managers stay in place. Run `devagatchi hooks uninstall` in an older repo-only checkout if it predates the checkout registry and was outside the current repo during uninstall.
+
+To build from source instead, use Rust 1.89+ and Git:
 
 ```sh
 git clone https://github.com/paul-pilipczuk/Devagatchi.git
@@ -12,33 +41,7 @@ cd Devagatchi
 cargo install --path . --offline --force
 ```
 
-For an existing checkout, update its source before running the same install command. Editing or pulling Rust source does not update the installed executable until you rebuild/install it. Your pets are stored separately and survive updates. Do not rerun `init` for an existing pet.
-
-If `devagatchi` is not found, run `source "$HOME/.cargo/env"` or add your Cargo `bin` directory to `PATH`. Run `devagatchi --version` to verify the installed version.
-
-## Set up once
-
-In the repository you work on:
-
-```sh
-devagatchi init Mochi --global
-devagatchi hooks install
-devagatchi color magenta --global
-```
-
-Now use `git commit` normally. The post-commit hook feeds your pet, awards XP for eligible changes, and displays the food bar. If an agent bypasses hooks, run `devagatchi sync` to catch up. No background process is required.
-
-If you already have a global pet, skip `init` and run `hooks install` in each repository you want connected. Existing history is the baseline when a new repository is connected; it is not rewarded. An already-connected repository retains its pending work.
-
-You can instead adopt a repository pet, or keep both:
-
-```sh
-devagatchi init Scout --repo
-devagatchi status
-devagatchi mode traditional --repo
-```
-
-`init NAME [PATH] [cozy|traditional] [--global|--repo]` also supports a repository path and initial mode. Defaults are the current directory, cozy mode, and global scope. Quote names and paths with spaces.
+After upgrading an older Cargo install to a build with these commands, run `devagatchi install` once to opt in to managed updates. Use the installed path it prints or put that directory first on `PATH`. Run `devagatchi setup` in an existing checkout if its hook still points to the old executable. For a Cargo-managed copy, `devagatchi uninstall` delegates binary removal to Cargo.
 
 ## Global and repository pets
 
@@ -125,8 +128,12 @@ Pets start at level 1. Level 2 takes 30 XP, and each following level costs 11.5%
 
 | Command | Behavior |
 | --- | --- |
+| `devagatchi setup` | Reuse or adopt a pet and set up the current checkout |
 | `devagatchi` / `devagatchi status` | Show applicable global and repository pets |
 | `devagatchi stats` | Show XP progress and lifetime activity for applicable pets |
+| `devagatchi install` | Install this executable for the current user |
+| `devagatchi update` | Install the latest stable release |
+| `devagatchi uninstall [--purge]` | Remove the CLI and owned hooks. Saves are kept by default. |
 | `devagatchi init Mochi --global` | Adopt a global pet and connect this repo |
 | `devagatchi init Scout --repo` | Adopt a pet in this checkout |
 | `devagatchi connect` | Connect this checkout to the global pet |
@@ -165,7 +172,7 @@ Keep your existing hooks' behavior and exit status when integrating these calls.
 
 Recorded amendment/rebase mappings mark rewritten commits as already handled, without an extra reward. Additional edits made while amending an already rewarded commit are conservatively not rewarded. Unrecognized rewritten/divergent history stops automatic rewards instead of guessing; `reconcile` explicitly skips pending history while preserving the pet. Repeated syncs never reward the same recorded commit again. Arbitrary history rewrites and cherry-picks with new IDs are not a general plagiarism or duplicate-patch detector.
 
-- No daemon, background watcher, polling, network calls, or runtime packages.
+- Hooks and pet commands run offline. Installation updates contact GitHub only when you run `devagatchi update`.
 - One short-lived hook supervisor/worker. Hook work has a 1-second budget; failures never reject Git operations. On Unix a timed-out worker and its Git subprocess group are terminated. A later `sync --catch-up` retries unfinished work.
 - Normal sync refuses ranges above 200 commits. Explicit catch-up processes 200 unprocessed commits per repository per call. Individual Git subprocesses have a 5-second limit and output is capped at 16 MiB. Large files/history can be deferred or rejected rather than consuming unbounded resources.
 - Devagatchi asks Git for statistics on unprocessed commits in batches and reuses the results between pets with matching exclusions. A commit directly on the saved checkpoint skips the history range scan.
@@ -186,7 +193,7 @@ The first state-changing operation writes the new format and keeps a `.v1.bak` c
 
 **Version 0.4 changes the privacy boundary:** Git reads committed file contents locally to calculate line statistics. Devagatchi's hooks and sync request numeric counts, paths, and change metadata from Git. Devagatchi filters the paths and stores counts and commit metadata. Source files, patches, and commit messages stay out of the app. External diff helpers, text conversion, and lazy fetching are disabled.
 
-State includes local repository paths and is not encrypted. Keep it private if those paths are sensitive. Devagatchi has no network code, analytics, or AI runtime. Git push itself can use the network independently of the pet.
+State includes local repository paths and is not encrypted. Keep it private if those paths are sensitive. Devagatchi sends no analytics and has no AI runtime. The update command contacts GitHub to retrieve release files. Git push itself can use the network independently of the pet.
 
 ## Contributing and license
 
