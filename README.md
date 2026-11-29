@@ -29,7 +29,7 @@ devagatchi update
 devagatchi uninstall
 ```
 
-`update` checks for a stable GitHub Release and verifies the download before replacing the managed executable. It keeps saved pets and offers hook setup or repair only when needed in the current connected repo. Hooks and pet commands work offline. Use `devagatchi sync` after updating to catch up on committed work. `reconcile` is only for intentionally skipping pending rewards after a branch switch or rewrite.
+`update` checks for a stable GitHub Release and verifies the download before replacing the managed executable. It keeps saved pets and offers hook setup or repair only when needed in the current connected repo. Hooks and pet commands work offline. Use `devagatchi sync` after updating to catch up on committed work. `reconcile` is only for intentionally skipping pending rewards after a branch rewrite.
 
 `uninstall` removes the installed executable and recognized Devagatchi hooks from known checkouts. It keeps pet saves by default, including when run in a script. Choose to delete pets at the prompt or use `devagatchi uninstall --purge` for a script. Reinstalling reuses retained saves. Custom hooks and hook managers stay in place. Run `devagatchi hooks uninstall` in an older repo-only checkout if it predates the checkout registry and was outside the current repo during uninstall.
 
@@ -47,10 +47,12 @@ After upgrading an older Cargo install to a build with these commands, run `deva
 
 | Scope | Storage | Activity |
 | --- | --- | --- |
-| Global | `$XDG_DATA_HOME/devagatchi/pet.txt`, or `~/.local/share/devagatchi/pet.txt` | Explicitly connected repositories |
-| Repository | `.devagatchi.local` at the checkout root | That checkout |
+| Global | `$XDG_DATA_HOME/devagatchi/pet.txt`, or `~/.local/share/devagatchi/pet.txt` | Local branches of connected repositories |
+| Repository | `.devagatchi.local` at the checkout root | Local branches of that repository |
 
 `devagatchi connect` connects the current repository to the global pet without installing hooks. Hook installation connects it too. Nothing scans your computer for repositories.
+
+Connecting a new repo sets the history of all existing local branches as the baseline. On the first sync of an older save, Devagatchi preserves the previous checkpoint and considers additional branch commits dated since enrollment.
 
 If both pets exist, the same commit can feed **both**, without splitting the reward. Each pet has its own daily allowance, fullness, and care mode. Your global pet may earn a smaller incremental reward if it has already received activity from other repositories that day.
 
@@ -137,7 +139,7 @@ Pets start at level 1. Level 2 takes 30 XP, and each following level costs 11.5%
 | `devagatchi init Mochi --global` | Adopt a global pet and connect this repo |
 | `devagatchi init Scout --repo` | Adopt a pet in this checkout |
 | `devagatchi connect` | Connect this checkout to the global pet |
-| `devagatchi sync` | Process this repo for both applicable pets; outside a repo, process global connections |
+| `devagatchi sync` | Process all local branches in this repo for both applicable pets. Outside a repo, process global connections. |
 | `devagatchi sync --global` | Process all repositories connected to the global pet |
 | `devagatchi sync --repo` | Process only the current repository pet |
 | `devagatchi sync --catch-up` | Process up to 200 pending commits per repo; repeat if more remain |
@@ -170,7 +172,7 @@ devagatchi hook push || :
 
 Keep your existing hooks' behavior and exit status when integrating these calls. Git has no standard local post-push hook, so the optional push display runs before the push and does not claim success.
 
-Recorded amendment/rebase mappings mark rewritten commits as already handled, without an extra reward. Additional edits made while amending an already rewarded commit are conservatively not rewarded. Unrecognized rewritten/divergent history stops automatic rewards instead of guessing; `reconcile` explicitly skips pending history while preserving the pet. Repeated syncs never reward the same recorded commit again. Arbitrary history rewrites and cherry-picks with new IDs are not a general plagiarism or duplicate-patch detector.
+Recorded amendment/rebase mappings mark rewritten commits as already handled, without an extra reward. Additional edits made while amending an already rewarded commit are conservatively not rewarded. Sync reads all local branches, including branches checked out in linked worktrees. Tags and remote-tracking refs are outside its scope. A commit shared by several branches earns rewards once per pet. An unrecognized rewrite skips the affected branch while other branches can still earn rewards. Run `reconcile` on the rewritten branch only if you want to skip its pending rewards. Arbitrary history rewrites and cherry-picks with new IDs are not a general plagiarism or duplicate-patch detector.
 
 - Hooks and pet commands run offline. Installation updates contact GitHub only when you run `devagatchi update`.
 - One short-lived hook supervisor/worker. Hook work has a 1-second budget; failures never reject Git operations. On Unix a timed-out worker and its Git subprocess group are terminated. A later `sync --catch-up` retries unfinished work.

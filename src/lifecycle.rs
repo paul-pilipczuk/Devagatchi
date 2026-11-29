@@ -257,7 +257,7 @@ fn save_files(base: &Path) -> Result<Vec<PathBuf>, String> {
             .map_err(|e| format!("Could not inspect {}: {e}", path.display()))?;
         if !matches!(
             &header,
-            b"devagatchi-v1" | b"devagatchi-v2" | b"devagatchi-v3"
+            b"devagatchi-v1" | b"devagatchi-v2" | b"devagatchi-v3" | b"devagatchi-v4"
         ) {
             return Err(format!("Unrecognized pet save: {}", path.display()));
         }
