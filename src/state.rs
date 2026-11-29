@@ -1,6 +1,6 @@
 use crate::{care, git, now, progress};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt::Write as _,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -14,6 +14,7 @@ pub struct Binding {
     pub baseline: String,
     pub head: String,
     pub since: u64,
+    pub branches: Option<BTreeMap<String, String>>,
 }
 #[derive(Clone, Debug)]
 pub struct Event {
@@ -296,7 +297,7 @@ impl Pet {
         let has_lifetime = match rows.next() {
             Some("devagatchi-v1") => return Self::legacy(&data.lines().collect::<Vec<_>>()),
             Some("devagatchi-v2") => false,
-            Some("devagatchi-v3") => true,
+            Some("devagatchi-v3" | "devagatchi-v4") => true,
             _ => return Err("Unrecognized pet state".into()),
         };
         let fields: Vec<_> = rows
@@ -367,7 +368,30 @@ impl Pet {
                         baseline: (*baseline).into(),
                         head: (*head).into(),
                         since: number(since)?,
+                        branches: None,
                     });
+                }
+                ["B"] => {
+                    let repo = pet
+                        .repos
+                        .last_mut()
+                        .filter(|repo| repo.branches.is_none())
+                        .ok_or("Invalid branch checkpoint section")?;
+                    repo.branches = Some(BTreeMap::new());
+                }
+                ["B", name, id] if !id.is_empty() && git::oid_or_empty(id) => {
+                    let name = decode(name)?;
+                    if name != git::DETACHED_HEAD && !name.starts_with("refs/heads/") {
+                        return Err("Invalid branch checkpoint name".into());
+                    }
+                    let branches = pet
+                        .repos
+                        .last_mut()
+                        .and_then(|repo| repo.branches.as_mut())
+                        .ok_or("Missing branch checkpoint section")?;
+                    if branches.insert(name, (*id).into()).is_some() {
+                        return Err("Duplicate branch checkpoint".into());
+                    }
                 }
                 ["E", key, at, added, deleted, kind]
                     if matches!(*kind, "c" | "m" | "u" | "cozy" | "traditional") =>
@@ -440,6 +464,7 @@ impl Pet {
             baseline: p[4].into(),
             head: p[4].into(),
             since: now(),
+            branches: None,
         };
         let mut pet = Self::new(decode(p[1])?, p[2].into(), binding);
         pet.species = p.get(8).unwrap_or(&"cat").to_string();
@@ -457,7 +482,7 @@ impl Pet {
         let event_keys = self.validate()?;
         reject_symlink(path)?;
         let mut data = format!(
-            "devagatchi-v3\n{}\t{}\t{}\n{}\t{}\t{}\t{}\t{}\t{}\n",
+            "devagatchi-v4\n{}\t{}\t{}\n{}\t{}\t{}\t{}\t{}\t{}\n",
             encode(&self.name),
             self.species,
             self.color,
@@ -488,6 +513,12 @@ impl Pet {
                 r.head,
                 r.since
             );
+            if let Some(branches) = &r.branches {
+                data.push_str("B\n");
+                for (name, id) in branches {
+                    writeln!(data, "B\t{}\t{id}", encode(name)).unwrap();
+                }
+            }
         }
         for e in &self.events {
             write!(
@@ -647,6 +678,7 @@ mod review_regressions {
                 baseline: String::new(),
                 head: String::new(),
                 since: 0,
+                branches: None,
             },
         );
         p.start = 0;

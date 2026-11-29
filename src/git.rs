@@ -1,8 +1,8 @@
 use crate::{now, state::Binding};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -10,6 +10,10 @@ use std::{
 };
 
 pub fn bytes(root: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+    git_output(root, args, None)
+}
+
+fn git_output(root: &str, args: &[&str], input: Option<String>) -> Result<Vec<u8>, String> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -32,11 +36,19 @@ pub fn bytes(root: &str, args: &[&str]) -> Result<Vec<u8>, String> {
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .spawn()
         .map_err(|e| format!("Cannot run Git: {e}"))?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    let writer = input.map(|input| {
+        let mut stdin = child.stdin.take().unwrap();
+        thread::spawn(move || stdin.write_all(input.as_bytes()))
+    });
     let out = thread::spawn(move || {
         let mut b = Vec::new();
         stdout
@@ -79,6 +91,12 @@ pub fn bytes(root: &str, args: &[&str]) -> Result<Vec<u8>, String> {
             "Git failed: {}",
             String::from_utf8_lossy(&stderr).trim()
         ));
+    }
+    if let Some(writer) = writer {
+        writer
+            .join()
+            .map_err(|_| "Git input writer failed")?
+            .map_err(|e| e.to_string())?;
     }
     Ok(stdout)
 }
@@ -132,16 +150,74 @@ pub fn tip(root: &str) -> Result<(String, Option<String>), String> {
     let direct_parent = fields.next().is_none().then(|| parent.to_owned());
     Ok((id.to_owned(), direct_parent))
 }
+
+pub const DETACHED_HEAD: &str = "HEAD";
+
+#[derive(Clone)]
+pub struct BranchTips {
+    pub refs: BTreeMap<String, String>,
+    pub current: Option<String>,
+    pub parent: Option<String>,
+}
+
+pub fn branch_tips(root: &str) -> Result<BranchTips, String> {
+    let rows = run(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%09%(objectname)%09%(if)%(HEAD)%(then)current%(else)other%(end)",
+            "refs/heads/",
+        ],
+    )?;
+    let mut refs = BTreeMap::new();
+    let mut current = None;
+    let (head, parent) = tip(root)?;
+    for row in rows.lines() {
+        let mut fields = row.split('\t');
+        let name = fields.next().ok_or("Missing branch name")?;
+        let id = fields
+            .next()
+            .filter(|id| !id.is_empty() && oid_or_empty(id))
+            .ok_or("Invalid branch tip")?;
+        if fields.next() == Some("current") {
+            current = Some(name.into());
+        }
+        refs.insert(name.to_owned(), id.to_owned());
+    }
+    // Include work committed with a detached HEAD without scanning other worktrees.
+    if current.is_none() && !head.is_empty() {
+        refs.insert(DETACHED_HEAD.into(), head.clone());
+        current = Some(DETACHED_HEAD.into());
+    }
+    // A concurrent commit may have changed HEAD between the two queries.
+    let parent = parent.filter(|_| current.as_ref().and_then(|name| refs.get(name)) == Some(&head));
+    Ok(BranchTips {
+        refs,
+        current,
+        parent,
+    })
+}
+
+pub fn revisions(root: &str, args: &[&str], input: String) -> Result<String, String> {
+    String::from_utf8(git_output(root, args, Some(input))?)
+        .map_err(|_| "Invalid Git history output".into())
+}
+
 pub fn binding(path: &str) -> Result<Binding, String> {
     let root = root(path)?;
     let common = common(&root)?;
-    let head = head(&root)?;
+    let tips = branch_tips(&root)?;
+    let head = tips
+        .current
+        .and_then(|name| tips.refs.get(&name).cloned())
+        .unwrap_or_default();
     Ok(Binding {
         root,
         common,
         baseline: head.clone(),
         head,
         since: now(),
+        branches: Some(tips.refs),
     })
 }
 pub fn exclude_local(root: &str) -> Result<(), String> {

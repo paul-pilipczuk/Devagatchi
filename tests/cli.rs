@@ -42,9 +42,12 @@ impl Sandbox {
         String::from_utf8(o.stdout).unwrap()
     }
     fn git(&self, args: &[&str]) -> String {
+        self.git_at(&self.0.join("repo"), args)
+    }
+    fn git_at(&self, root: &std::path::Path, args: &[&str]) -> String {
         let o = Command::new("git")
             .arg("-C")
-            .arg(self.0.join("repo"))
+            .arg(root)
             .args(args)
             .env("XDG_DATA_HOME", self.0.join("data"))
             .env("GIT_AUTHOR_NAME", "Test")
@@ -178,7 +181,7 @@ fn legacy_migration_preserves_identity_and_totals() {
     s.ok(&["color", "cyan"]);
     assert!(fs::read_to_string(s.global())
         .unwrap()
-        .starts_with("devagatchi-v3"));
+        .starts_with("devagatchi-v4"));
     assert!(s.ok(&["sync"]).contains("0 new commit(s)"));
     assert!(s.global().with_extension("txt.v1.bak").exists());
 }
@@ -196,9 +199,9 @@ fn v2_stats_credit_recorded_commits_once_and_preserve_care() {
     // Version 2 has the same event rows, but has no lifetime record.
     let saved = fs::read_to_string(s.global()).unwrap();
     let v2 = saved
-        .replacen("devagatchi-v3", "devagatchi-v2", 1)
+        .replacen("devagatchi-v4", "devagatchi-v2", 1)
         .lines()
-        .filter(|row| !row.starts_with("T\t"))
+        .filter(|row| *row != "B" && !row.starts_with("B\t") && !row.starts_with("T\t"))
         .map(|row| format!("{row}\n"))
         .collect::<String>();
     fs::write(s.global(), &v2).unwrap();
@@ -347,21 +350,30 @@ fn hooks_feed_both_preserve_amends_and_uninstall_cleanly() {
     s.commit("food.txt", &"x\n".repeat(25));
     assert!(s.ok(&["stats", "--global"]).contains("Food earned: 23"));
     assert!(s.ok(&["stats", "--repo"]).contains("Food earned: 23"));
+    s.git(&["branch", "same-tip"]);
+    assert!(s.ok(&["sync"]).contains("0 new commit(s)"));
     s.git(&["commit", "--amend", "-qm", "rewritten work"]);
     assert!(s.ok(&["sync"]).contains("0 new commit(s)"));
     assert!(s.ok(&["stats", "--global"]).contains("Commits spotted: 1"));
     assert_eq!(s.ok(&["stats"]).matches("Lifetime XP: 16").count(), 2);
     // Revisit the rewrite from before the first commit to exercise the saved alias.
-    let amended = s.git(&["rev-parse", "HEAD"]);
     let state = fs::read_to_string(s.global()).unwrap();
     assert_eq!(
         state.lines().filter(|row| row.starts_with("S\t")).count(),
         1
     );
-    let rewind = state.replace(&format!("\t{}\t", amended.trim()), "\t\t");
+    let rewind = state
+        .lines()
+        .filter(|row| !row.starts_with("B\t"))
+        .map(|row| format!("{row}\n"))
+        .collect::<String>();
     assert_ne!(rewind, state);
     fs::write(s.global(), rewind).unwrap();
     assert!(s.ok(&["sync", "--global"]).contains("0 new commit(s)"));
+    s.git(&["switch", "-qc", "fresh-branch"]);
+    s.git(&["commit", "--amend", "-qm", "First action on new branch"]);
+    assert!(s.ok(&["sync"]).contains("0 new commit(s)"));
+    assert_eq!(s.ok(&["stats"]).matches("Lifetime XP: 16").count(), 2);
     let before = fs::read(s.global()).unwrap();
     s.ok(&["hook", "push"]);
     assert_eq!(before, fs::read(s.global()).unwrap());
@@ -440,7 +452,7 @@ fn hook_batches_only_git_metadata_and_statistics() {
         .any(|arg| matches!(arg, "-p" | "--patch")));
     for line in trace.lines() {
         assert!(
-            [" rev-parse ", " rev-list ", " log "]
+            [" rev-parse ", " rev-list ", " for-each-ref ", " log "]
                 .iter()
                 .any(|verb| line.contains(verb)),
             "Unexpected Git call: {line}"
@@ -492,13 +504,6 @@ fn worktrees_share_global_duplicate_protection_but_keep_local_pets() {
     let other = s.0.join("worktree");
     s.git(&["worktree", "add", "-b", "other", other.to_str().unwrap()]);
     assert!(s
-        .command(&["connect"])
-        .current_dir(&other)
-        .output()
-        .unwrap()
-        .status
-        .success());
-    assert!(s
         .command(&["init", "R", "--repo"])
         .current_dir(&other)
         .output()
@@ -507,6 +512,7 @@ fn worktrees_share_global_duplicate_protection_but_keep_local_pets() {
         .success());
     s.commit("food", "x\n");
     s.ok(&["sync"]);
+    assert!(s.ok(&["stats", "--global"]).contains("Commits spotted: 1"));
     let head = s.git(&["rev-parse", "HEAD"]);
     let out = Command::new("git")
         .arg("-C")
@@ -521,8 +527,41 @@ fn worktrees_share_global_duplicate_protection_but_keep_local_pets() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(s.ok(&["stats", "--global"]).contains("Commits spotted: 1"));
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&other)
+        .args(["commit", "--allow-empty", "-qm", "Agent commit"])
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let out = s.command(&["sync"]).current_dir(&other).output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Global: 1 new commit(s)"));
+    assert!(s.ok(&["stats", "--global"]).contains("Commits spotted: 2"));
 }
+#[test]
+fn first_amend_in_linked_worktree_does_not_reward_existing_work_twice() {
+    let s = Sandbox::new();
+    s.setup();
+    s.commit("baseline", "b\n");
+    s.ok(&["init", "G"]);
+    s.ok(&["hooks", "install"]);
+    s.commit("food", "x\n");
+    assert!(s.ok(&["stats"]).contains("Lifetime XP: 13"));
+    let worktree = s.0.join("agent");
+    s.git(&["worktree", "add", "-b", "agent", worktree.to_str().unwrap()]);
+    s.git_at(
+        &worktree,
+        &["commit", "--amend", "-qm", "Agent amended existing work"],
+    );
+    assert!(s.ok(&["sync"]).contains("0 new commit(s)"));
+    assert!(s.ok(&["stats"]).contains("Lifetime XP: 13"));
+}
+
 #[test]
 fn concurrent_feeding_preserves_state_and_locks_release_after_exit() {
     let s = Sandbox::new();
@@ -915,7 +954,7 @@ esac
 }
 
 #[test]
-fn sync_without_hooks_credits_commits_and_reports_branch_divergence() {
+fn sync_without_hooks_credits_other_branches_and_guards_rewrites() {
     let s = Sandbox::new();
     s.setup();
     s.commit("base", "baseline\n");
@@ -928,12 +967,69 @@ fn sync_without_hooks_credits_commits_and_reports_branch_divergence() {
     assert!(s.ok(&["sync"]).contains("1 new commit(s), +1 / -0 lines"));
     assert!(s.ok(&["stats"]).contains("Lifetime XP: 13"));
 
-    let before = fs::read(s.global()).unwrap();
+    let original = s.git(&["branch", "--show-current"]);
     s.git(&["switch", "-qc", "other-work", baseline.trim()]);
     s.commit("other.txt", "more work\n");
+    s.git(&["switch", original.trim()]);
+    assert!(s.ok(&["sync"]).contains("1 new commit(s), +1 / -0 lines"));
+    assert!(s.ok(&["stats"]).contains("Lifetime XP: 26"));
+    s.git(&["merge", "--no-ff", "-qm", "Merge agent work", "other-work"]);
+    assert!(s.ok(&["sync"]).contains("1 new commit(s), +0 / -0 lines"));
+    assert!(s.ok(&["stats"]).contains("Lifetime XP: 26"));
+
+    let before = fs::read(s.global()).unwrap();
+    s.git(&["branch", "-f", "other-work", baseline.trim()]);
     let out = s.cli(&["sync"]);
     assert!(!out.status.success());
     assert!(!String::from_utf8_lossy(&out.stdout).contains("0 new commit(s)"));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("Sync skipped this checkout"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Skipped branch other-work"));
     assert_eq!(before, fs::read(s.global()).unwrap());
+    s.commit("more.txt", "still working\n");
+    let out = s.cli(&["sync"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 new commit(s), +1 / -0 lines"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Skipped branch other-work"));
+    assert!(s.ok(&["stats"]).contains("Lifetime XP: 39"));
+}
+
+#[test]
+fn legacy_branch_checkpoints_recover_recent_commits_without_baseline_rewards() {
+    let s = Sandbox::new();
+    s.setup();
+    s.commit("base", "baseline\n");
+    let original = s.git(&["branch", "--show-current"]);
+    let baseline = s.git(&["rev-parse", "HEAD"]);
+    s.ok(&["init", "Mochi"]);
+    let raw = fs::read_to_string(s.global()).unwrap();
+    let legacy = raw
+        .lines()
+        .filter(|row| *row != "B" && !row.starts_with("B\t"))
+        .map(|row| format!("{row}\n"))
+        .collect::<String>()
+        .replacen("devagatchi-v4", "devagatchi-v3", 1);
+    fs::write(s.global(), legacy).unwrap();
+    s.git(&["switch", "-qc", "archived"]);
+    let old = Command::new("git")
+        .arg("-C")
+        .arg(s.0.join("repo"))
+        .args(["commit", "--allow-empty", "-qm", "Old work"])
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .env("GIT_AUTHOR_DATE", "2001-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z")
+        .output()
+        .unwrap();
+    assert!(old.status.success());
+    s.git(&["switch", "-qc", "agent", baseline.trim()]);
+    s.commit("agent.txt", "pending work\n");
+    s.git(&["switch", original.trim()]);
+
+    assert!(s.ok(&["sync"]).contains("1 new commit(s), +1 / -0 lines"));
+    assert!(s.ok(&["stats"]).contains("Lifetime XP: 13"));
+    let before = fs::read_to_string(s.global()).unwrap();
+    assert!(before.starts_with("devagatchi-v4"));
+    assert!(s.ok(&["sync"]).contains("0 new commit(s)"));
+    assert_eq!(fs::read_to_string(s.global()).unwrap(), before);
 }

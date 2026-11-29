@@ -252,22 +252,25 @@ fn sync_selected(scope: Scope, catch_up: bool) -> Result<(), String> {
         let result = (|| -> Result<(), String> {
             let _guard = Guard::acquire(&path)?;
             let mut pet = Pet::load(&path)?;
-            if only.is_some_and(|r| !pet.repos.iter().any(|b| b.root == r)) {
-                println!(
-                    "{label}: this checkout is not connected; run devagatchi connect to opt in."
-                );
-                return Ok(());
-            }
-            let before_heads: Vec<_> = pet.repos.iter().map(|r| r.head.clone()).collect();
+            let selected = if let Some(root) = only {
+                if pet.repos.iter().any(|repo| repo.root == root) {
+                    Some(root.to_owned())
+                } else {
+                    // A global connection covers the shared local branches of linked worktrees.
+                    let common = git::common(root)?;
+                    let Some(repo) = pet.repos.iter().find(|repo| repo.common == common) else {
+                        println!("{label}: this repository is not connected; run devagatchi setup to opt in.");
+                        return Ok(());
+                    };
+                    Some(repo.root.clone())
+                }
+            } else {
+                None
+            };
             let before_xp = pet.lifetime.xp;
             let before_events = pet.events.len();
-            let report = if catch_up {
-                activity::catch_up(&mut pet, only, &mut cache)
-            } else {
-                activity::sync(&mut pet, only, &mut cache)
-            };
-            let checkpoint_changed = pet.repos.iter().map(|r| &r.head).ne(before_heads.iter());
-            if report.commits > 0 || checkpoint_changed {
+            let report = activity::sync(&mut pet, selected.as_deref(), only, &mut cache, catch_up);
+            if report.commits > 0 || report.checkpoint_changed {
                 pet.save(&path)?;
             }
             if report.commits == 0 && !report.errors.is_empty() {
@@ -363,13 +366,16 @@ fn run() -> Result<(), String> {
             "push" => display_pets(paths(Scope::Auto, false)?, false),
             "rewrite" => {
                 let root = git::root(".")?;
+                let common = git::common(&root)?;
+                let branch = git::run(&root, &["symbolic-ref", "--quiet", "HEAD"])
+                    .unwrap_or_else(|_| git::DETACHED_HEAD.into());
                 let mappings = hooks::mappings()?;
                 let mut errors = vec![];
                 for (label, path) in paths_at(Scope::Auto, false, Some(&root))? {
                     let result = (|| -> Result<(), String> {
                         let _guard = Guard::acquire(&path)?;
                         let mut pet = Pet::load(&path)?;
-                        activity::rewrite(&mut pet, &root, &mappings)?;
+                        activity::rewrite(&mut pet, &root, &common, &branch, &mappings)?;
                         pet.save(&path)?;
                         Ok(())
                     })();
@@ -396,30 +402,46 @@ fn run() -> Result<(), String> {
                 if !lifecycle::interactive() {
                     return Err("Reconcile skips pending food and XP. Use sync to count commits. Pass --yes only if you intend to skip the pending commits.".into());
                 }
-                println!("Reconcile marks this checkout's current history as handled. Pending commits will earn no food or XP. Use sync for normal catch-up.");
+                println!("Reconcile marks the current branch's history as handled. Pending commits on that branch will earn no food or XP. Use sync for normal catch-up.");
                 if !lifecycle::confirm("Skip pending commits for the selected pets? [y/N]", false)?
                 {
                     println!("Reconcile cancelled.");
                     return Ok(());
                 }
             }
-            let head = git::head(&root)?;
+            let tips = git::branch_tips(&root)?;
+            let Some(current) = &tips.current else {
+                return Err("The current checkout has no commits to reconcile.".into());
+            };
+            let head = &tips.refs[current];
+            let common = git::common(&root)?;
             for (label, path) in pets {
                 let _guard = Guard::acquire(&path)?;
                 let mut pet = Pet::load(&path)?;
-                let Some(repo) = pet.repos.iter_mut().find(|repo| repo.root == root) else {
-                    println!("{label}: this checkout is not connected. Run devagatchi setup to connect it.");
-                    continue;
-                };
-                if repo.head == head {
-                    println!("{label}: this checkout is already at its saved checkpoint.");
-                    continue;
+                let mut connected = false;
+                let mut changed = false;
+                for repo in pet.repos.iter_mut().filter(|repo| {
+                    repo.common == common && (current != git::DETACHED_HEAD || repo.root == root)
+                }) {
+                    connected = true;
+                    let checkpoint = if let Some(branches) = &mut repo.branches {
+                        branches.entry(current.clone()).or_default()
+                    } else {
+                        &mut repo.head
+                    };
+                    if checkpoint != head {
+                        checkpoint.clone_from(head);
+                        changed = true;
+                    }
                 }
-                repo.baseline = head.clone();
-                repo.head = head.clone();
-                repo.since = now();
-                pet.save(&path)?;
-                println!("{label}: checkpoint moved to the current checkout. Pending food and XP were skipped.");
+                if changed {
+                    pet.save(&path)?;
+                    println!("{label}: accepted the current branch history. Pending food and XP on this branch were skipped.");
+                } else if connected {
+                    println!("{label}: the current branch is already at its saved checkpoint.");
+                } else {
+                    println!("{label}: this checkout is not connected. Run devagatchi setup to connect it.");
+                }
             }
             Ok(())
         }
