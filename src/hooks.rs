@@ -266,6 +266,8 @@ pub fn invoke(args: &[String]) -> Result<(), String> {
             {
                 let _ = Command::new("/bin/kill")
                     .arg("-TERM")
+                    // A negative PID is the worker group, never a kill option.
+                    .arg("--")
                     .arg(format!("-{}", child.id()))
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
